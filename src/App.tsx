@@ -75,6 +75,7 @@ export default function App() {
     Tools: false,
   });
   const [isRescanning, setIsRescanning] = useState<boolean>(false);
+  const [missingIds, setMissingIds] = useState<string[]>([]);
   const [isDropHover, setIsDropHover] = useState<boolean>(false);
 
   const [isClosing, setIsClosing] = useState<boolean>(false);
@@ -452,31 +453,35 @@ export default function App() {
     try {
       const res = await ipc.rescanShortcuts();
       setConfig(res.config);
+      setMissingIds(res.rescan.missing_ids);
       const added = res.rescan.added;
       const missingCount = res.rescan.missing_ids.length;
+      const missingNotice =
+        missingCount > 0
+          ? `${missingCount} missing ${missingCount === 1 ? "shortcut" : "shortcuts"} found — review them in Settings → Missing Shortcuts.`
+          : undefined;
+
       if (res.rescan.warning) {
         pushToast(
           "warning",
           added > 0
             ? `Discovered ${added} ${added === 1 ? "shortcut" : "shortcuts"} (scan incomplete)`
             : "System scan completed with warnings",
-          res.rescan.warning,
+          missingNotice
+            ? `${res.rescan.warning} ${missingNotice}`
+            : res.rescan.warning,
         );
       } else if (added > 0) {
         pushToast(
           "success",
           `Discovered ${added} new ${added === 1 ? "shortcut" : "shortcuts"}`,
-          missingCount > 0
-            ? `${missingCount} missing entries can be reviewed in Settings.`
-            : undefined,
+          missingNotice,
         );
       } else {
         pushToast(
           "info",
           "System scan complete",
-          missingCount > 0
-            ? `${missingCount} missing entries found (review in Settings).`
-            : "All shortcuts are up to date.",
+          missingNotice ?? "All shortcuts are up to date.",
         );
       }
       return res.rescan.missing_ids;
@@ -586,6 +591,7 @@ export default function App() {
       try {
         const next = await ipc.removeItem(item.id);
         setConfig(next);
+        setMissingIds((prev) => prev.filter((id) => id !== item.id));
         pushToast("info", `Removed ${item.name}`);
       } catch (err) {
         handleUnknownError(err);
@@ -624,13 +630,25 @@ export default function App() {
     [applyLayoutState, pushToast],
   );
 
+  const handleRemoveMissingItem = useCallback(
+    async (id: string) => {
+      const next = await ipc.removeItem(id);
+      setConfig(next);
+      setMissingIds((prev) => prev.filter((missingId) => missingId !== id));
+      pushToast("info", "Removed missing shortcut");
+    },
+    [pushToast],
+  );
+
   const handleDismissMissing = useCallback(
     async (ids: string[]) => {
       const next = await ipc.dismissMissingItems(ids);
       setConfig(next);
+      const removedSet = new Set(ids);
+      setMissingIds((prev) => prev.filter((id) => !removedSet.has(id)));
       pushToast(
         "info",
-        `Removed ${ids.length} missing ${ids.length === 1 ? "entry" : "entries"}`,
+        `Removed ${ids.length} missing ${ids.length === 1 ? "shortcut" : "shortcuts"}`,
       );
     },
     [pushToast],
@@ -639,6 +657,7 @@ export default function App() {
   const handleResetDefaults = useCallback(async () => {
     const next = await ipc.resetToDefaults();
     setConfig(next);
+    setMissingIds([]);
     pushToast("success", "Restored discovered defaults");
   }, [pushToast]);
 
@@ -786,6 +805,7 @@ export default function App() {
     <EdgeHandle
       expanded={false}
       edge={layout.edge}
+      handleStyle={config.handle_style}
       onExpand={() => void handleExpand()}
       onCollapse={() => void handleRequestCollapse()}
       onError={handleUnknownError}
@@ -934,10 +954,12 @@ export default function App() {
               hotkeyWarning={hotkeyWarning}
               isPortable={isPortable}
               isRescanning={isRescanning}
+              missingIds={missingIds}
               onClose={() => setSettingsOpen(false)}
               onRecordingChange={setHotkeyRecording}
               onSaveSettings={handleSaveSettings}
               onRescan={handleRescan}
+              onRemoveMissingItem={handleRemoveMissingItem}
               onDismissMissing={handleDismissMissing}
               onResetDefaults={handleResetDefaults}
             />

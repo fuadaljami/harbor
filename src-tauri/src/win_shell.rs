@@ -38,14 +38,16 @@ use windows::Win32::System::WindowsProgramming::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Programs, IShellItemImageFactory, IShellLinkW,
-    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
-    KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetKnownFolderPath, SHGetStockIconInfo,
+    ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGSI_ICON, SHGSI_LARGEICON,
+    SHSTOCKICONID, SHSTOCKICONINFO, SIID_RECYCLER, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics, MessageBoxW,
-    SetWindowPos, HICON, ICONINFO, MB_ICONERROR, MB_OK, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+    DestroyIcon, GetAncestor, GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
+    GetWindowRect, GetWindowThreadProcessId, MessageBoxW, SetWindowPos, GA_ROOTOWNER, HICON,
+    ICONINFO, MB_ICONERROR, MB_OK, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOWNORMAL,
 };
 
 use crate::config::AppPaths;
@@ -386,7 +388,12 @@ impl WinShell {
         icon_cache_dir: &Path,
     ) -> AppResult<Option<String>> {
         let trimmed = source_path.trim();
-        if trimmed.is_empty() || is_non_file_uri(trimmed) {
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        let virtual_target = classify_virtual_icon_target(trimmed);
+        if is_non_file_uri(trimmed) && virtual_target.is_none() {
             return Ok(None);
         }
 
@@ -395,8 +402,7 @@ impl WinShell {
             return Ok(None);
         }
 
-        let path = Path::new(trimmed);
-        if !is_drive_local_and_available(path) {
+        if virtual_target.is_none() && !is_drive_local_and_available(Path::new(trimmed)) {
             return Ok(None);
         }
 
@@ -677,11 +683,86 @@ pub fn bgra_premultiplied_to_straight_rgba(bgra: &[u8]) -> AppResult<Vec<u8>> {
     Ok(rgba)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualIconTarget {
+    Settings,
+    RecycleBin,
+}
+
+fn classify_virtual_icon_target(raw: &str) -> Option<VirtualIconTarget> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("ms-settings:") {
+        return Some(VirtualIconTarget::Settings);
+    }
+    if trimmed.eq_ignore_ascii_case("shell:RecycleBinFolder") {
+        return Some(VirtualIconTarget::RecycleBin);
+    }
+    None
+}
+
+fn resolve_windows_settings_icon_path() -> Option<PathBuf> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let immersive_dir = system_root.join("ImmersiveControlPanel");
+    let candidates = [
+        immersive_dir.join(r"images\logo.targetsize-64_altform-unplated.png"),
+        immersive_dir.join(r"images\logo.targetsize-64.png"),
+        immersive_dir.join(r"images\logo.png"),
+        immersive_dir.join("SystemSettings.exe"),
+    ];
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn extract_recycle_bin_icon_sync(icon_cache_dir: &Path) -> AppResult<Option<String>> {
+    let clean_cache_dir = strip_verbatim_prefix(icon_cache_dir);
+    let cache_hash = compute_icon_cache_key("shell:recyclebinfolder", 0, 0);
+    let cache_file = clean_cache_dir.join(format!("{cache_hash}.png"));
+    if cache_file.is_file() {
+        return Ok(Some(cache_file.to_string_lossy().into_owned()));
+    }
+
+    std::fs::create_dir_all(&clean_cache_dir)?;
+
+    let wide_shell = to_wide_null("shell:RecycleBinFolder");
+    let extracted = match extract_via_image_factory(&wide_shell) {
+        Ok(Some(pixels)) => Some(pixels),
+        Ok(None) | Err(_) => extract_stock_icon(SIID_RECYCLER)?,
+    };
+
+    let Some((width, height, rgba)) = extracted else {
+        return Ok(None);
+    };
+    let Some(img) = RgbaImage::from_raw(width, height, rgba) else {
+        return Err(AppError::Shell(
+            "Failed to construct RGBA image buffer".to_owned(),
+        ));
+    };
+
+    write_rgba_png_atomic(&cache_file, &img)?;
+    Ok(Some(cache_file.to_string_lossy().into_owned()))
+}
+
 fn extract_and_cache_icon_sync(
     source_path: &str,
     icon_cache_dir: &Path,
 ) -> AppResult<Option<String>> {
-    let input_path = strip_verbatim_prefix(Path::new(source_path));
+    let resolved_path: PathBuf;
+    let effective_source = match classify_virtual_icon_target(source_path) {
+        Some(VirtualIconTarget::RecycleBin) => {
+            return extract_recycle_bin_icon_sync(icon_cache_dir);
+        }
+        Some(VirtualIconTarget::Settings) => {
+            let Some(settings_path) = resolve_windows_settings_icon_path() else {
+                return Ok(None);
+            };
+            resolved_path = settings_path;
+            resolved_path.as_path()
+        }
+        None => Path::new(source_path),
+    };
+
+    let input_path = strip_verbatim_prefix(effective_source);
     if !is_drive_local_and_available(&input_path) {
         return Ok(None);
     }
@@ -861,7 +942,25 @@ fn extract_via_shgetfileinfo(wide_path: &[u16]) -> AppResult<Option<(u32, u32, V
         )
     };
     let hicon = OwnedHicon::new(shfi.hIcon);
-    if res == 0 || !hicon.is_valid() {
+    if res == 0 {
+        return Ok(None);
+    }
+    extract_hicon_rgba(hicon)
+}
+
+fn extract_stock_icon(siid: SHSTOCKICONID) -> AppResult<Option<(u32, u32, Vec<u8>)>> {
+    let mut sii = SHSTOCKICONINFO {
+        cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `sii.cbSize` is initialized and `SHGetStockIconInfo` populates `sii.hIcon` on success.
+    unsafe { SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut sii) }
+        .map_err(|err| AppError::Shell(format!("SHGetStockIconInfo failed: {err}")))?;
+    extract_hicon_rgba(OwnedHicon::new(sii.hIcon))
+}
+
+fn extract_hicon_rgba(hicon: OwnedHicon) -> AppResult<Option<(u32, u32, Vec<u8>)>> {
+    if !hicon.is_valid() {
         return Ok(None);
     }
 
@@ -1032,29 +1131,46 @@ fn resolve_launch_working_dir(target: &str, working_dir: Option<&str>) -> Option
     None
 }
 
+fn resolve_launch_command<'a>(target: &'a str, arguments: &'a str) -> (&'a str, String) {
+    let trimmed_target = target.trim();
+    let trimmed_args = arguments.trim();
+    if trimmed_target
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:"))
+    {
+        let combined_args = if trimmed_args.is_empty() {
+            trimmed_target.to_owned()
+        } else {
+            format!("{trimmed_target} {trimmed_args}")
+        };
+        return ("explorer.exe", combined_args);
+    }
+    (trimmed_target, trimmed_args.to_owned())
+}
+
 fn launch_target_sync(
     target: &str,
     arguments: &str,
     working_dir: Option<&str>,
     run_as_admin: bool,
 ) -> AppResult<()> {
+    let (effective_target, effective_args) = resolve_launch_command(target, arguments);
     let verb_wide = if run_as_admin {
         Some(to_wide_null("runas"))
     } else {
         None
     };
-    let file_wide = to_wide_null(target);
-    let args_trimmed = arguments.trim();
-    let params_wide = if args_trimmed.is_empty() {
+    let file_wide = to_wide_null(effective_target);
+    let params_wide = if effective_args.is_empty() {
         None
     } else {
-        Some(to_wide_null(args_trimmed))
+        Some(to_wide_null(&effective_args))
     };
 
-    let working_dir_wide =
-        resolve_launch_working_dir(target, working_dir).map(|p| to_wide_null(&p.to_string_lossy()));
+    let working_dir_wide = resolve_launch_working_dir(effective_target, working_dir)
+        .map(|p| to_wide_null(&p.to_string_lossy()));
 
-    let f_mask = if is_non_file_uri(target) {
+    let f_mask = if is_non_file_uri(effective_target) {
         SEE_MASK_FLAG_NO_UI
     } else {
         SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC
@@ -1187,6 +1303,53 @@ pub fn move_window_no_resize_async(hwnd_raw: isize, x: i32, y: i32) -> AppResult
 pub fn is_window_foreground(hwnd_raw: isize) -> bool {
     // SAFETY: Thread-safe Win32 foreground handle read compared numerically against `hwnd_raw`.
     unsafe { GetForegroundWindow() }.0 as isize == hwnd_raw
+}
+
+/// Returns the current Win32 foreground window handle as an integer (`0` if none).
+#[must_use]
+pub fn get_foreground_hwnd() -> isize {
+    // SAFETY: Pure Win32 foreground handle query.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// Checks whether `hwnd_raw`, an owned popup window (e.g. WebView2 `<select>`), or another window
+/// in the current process currently holds Win32 foreground focus.
+#[must_use]
+pub fn is_window_or_owned_foreground(hwnd_raw: isize) -> bool {
+    // SAFETY: Pure Win32 foreground, ancestor-owner, and PID queries with stack-local storage.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg.0 as isize == hwnd_raw {
+            return true;
+        }
+        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if GetAncestor(fg, GA_ROOTOWNER) == target {
+            return true;
+        }
+        let mut fg_pid = 0_u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        fg_pid != 0 && fg_pid == std::process::id()
+    }
+}
+
+/// Queries the screen-space physical bounding rectangle of `hwnd_raw`.
+#[must_use]
+pub fn get_window_rect(hwnd_raw: isize) -> Option<Win32Rect> {
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid stack `RECT` out-parameter for `GetWindowRect`.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    Some(Win32Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    })
 }
 
 /// Persists a fatal startup error to the log directory (or temp fallback) and displays a
@@ -1600,6 +1763,62 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_launch_command_routes_shell_uris_through_explorer() {
+        assert_eq!(
+            resolve_launch_command("shell:RecycleBinFolder", ""),
+            ("explorer.exe", "shell:RecycleBinFolder".to_owned())
+        );
+        assert_eq!(
+            resolve_launch_command("SHELL:AppsFolder", "--flag"),
+            ("explorer.exe", "SHELL:AppsFolder --flag".to_owned())
+        );
+        assert_eq!(
+            resolve_launch_command("ms-settings:", ""),
+            ("ms-settings:", String::new())
+        );
+        assert_eq!(
+            resolve_launch_command(r"C:\Windows\System32\notepad.exe", r"C:\test.txt"),
+            (r"C:\Windows\System32\notepad.exe", r"C:\test.txt".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn extracts_real_icons_for_recycle_bin_and_windows_settings() -> AppResult<()> {
+        let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_cache = std::env::temp_dir().join(format!(
+            "harbor_virtual_icon_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&temp_cache);
+
+        let shell = WinShell::new()?;
+
+        let recycle_icon = shell
+            .extract_icon_cached("shell:RecycleBinFolder", &temp_cache)
+            .await?;
+        let Some(recycle_png) = recycle_icon else {
+            panic!("Expected extracted PNG icon for shell:RecycleBinFolder");
+        };
+        let recycle_bytes = std::fs::read(Path::new(&recycle_png))?;
+        assert!(recycle_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        if resolve_windows_settings_icon_path().is_some() {
+            let settings_icon = shell
+                .extract_icon_cached("ms-settings:", &temp_cache)
+                .await?;
+            let Some(settings_png) = settings_icon else {
+                panic!("Expected extracted PNG icon for ms-settings:");
+            };
+            let settings_bytes = std::fs::read(Path::new(&settings_png))?;
+            assert!(settings_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_cache);
         Ok(())
     }
 }

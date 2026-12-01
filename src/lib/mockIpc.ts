@@ -130,6 +130,7 @@ export function createMockIpc(): HarborIpc {
   let config: DockConfig = {
     schema_version: 1,
     edge: "Left",
+    handle_style: "chevron",
     monitor_name: "\\\\.\\DISPLAY1",
     top_position: 140,
     auto_collapse_on_launch: true,

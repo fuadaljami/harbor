@@ -1,11 +1,12 @@
 import { useCallback, useRef } from "react";
-import { ChevronLeft, ChevronRight, GripHorizontal } from "lucide-react";
+import { Anchor, ChevronLeft, ChevronRight } from "lucide-react";
 import { ipc } from "../lib/ipc";
-import type { DockEdge } from "../types/dock";
+import type { DockEdge, EdgeHandleStyle } from "../types/dock";
 
 interface EdgeHandleProps {
   expanded: boolean;
   edge: DockEdge;
+  handleStyle?: EdgeHandleStyle;
   onExpand: () => void;
   onCollapse: () => void;
   onError: (err: unknown) => void;
@@ -14,6 +15,7 @@ interface EdgeHandleProps {
 export function EdgeHandle({
   expanded,
   edge,
+  handleStyle = "chevron",
   onExpand,
   onCollapse,
   onError,
@@ -100,7 +102,7 @@ export function EdgeHandle({
           }
         }
       }}
-      className={`w-[24px] h-[84px] bg-harbor-rail border border-harbor-handleBorder ${handleRadiusClass} flex flex-col items-center justify-center gap-1 select-none shadow-lg transition-colors duration-150 hover:bg-harbor-hover ${
+      className={`group w-[24px] h-[84px] bg-harbor-rail border border-harbor-handleBorder ${handleRadiusClass} flex items-center justify-center select-none shadow-lg transition-colors duration-150 hover:bg-harbor-hover ${
         expanded ? "cursor-pointer" : "cursor-ns-resize"
       }`}
       title={
@@ -109,22 +111,22 @@ export function EdgeHandle({
           : "Click to expand or drag vertically to reposition"
       }
     >
-      {!expanded && (
-        <GripHorizontal
-          className="w-3 h-3 text-harbor-textMuted/70"
+      {handleStyle === "anchor" ? (
+        <Anchor
+          size={14}
           strokeWidth={1.75}
+          className="text-[#B5BAC1] group-hover:text-[#5865F2] transition-colors duration-150"
         />
-      )}
-      {edge === "Left" ? (
+      ) : edge === "Left" ? (
         <ChevronRight
-          className={`w-4 h-4 text-harbor-blurple transition-transform duration-150 ease-discord ${
+          className={`w-4 h-4 text-[#5865F2] group-hover:text-[#7983F5] transition-[transform,color] duration-150 ease-discord ${
             expanded ? "rotate-180" : "rotate-0"
           }`}
           strokeWidth={2}
         />
       ) : (
         <ChevronLeft
-          className={`w-4 h-4 text-harbor-blurple transition-transform duration-150 ease-discord ${
+          className={`w-4 h-4 text-[#5865F2] group-hover:text-[#7983F5] transition-[transform,color] duration-150 ease-discord ${
             expanded ? "rotate-180" : "rotate-0"
           }`}
           strokeWidth={2}

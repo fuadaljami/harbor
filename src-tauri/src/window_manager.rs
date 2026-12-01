@@ -672,27 +672,95 @@ impl WindowCoordinator {
             return;
         };
         let hwnd_raw = hwnd.0 as isize;
-        if win_shell::is_window_foreground(hwnd_raw) {
-            return;
-        }
+        let initially_foreground = win_shell::is_window_or_owned_foreground(hwnd_raw);
 
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let coord = app_clone.state::<WindowCoordinator>();
-            if coord.epoch.load(Ordering::SeqCst) != expand_epoch {
-                return;
-            }
-            if coord.inner.lock().phase != WindowPhase::Expanded {
-                return;
-            }
-            let Ok(win) = main_window(&app_clone) else {
-                return;
-            };
-            if !win_shell::is_window_foreground(hwnd_raw) {
-                let _ = win.set_focus();
+            let mut saw_foreground = initially_foreground;
+            if !initially_foreground {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let coord = app_clone.state::<WindowCoordinator>();
+                if coord.epoch.load(Ordering::SeqCst) != expand_epoch
+                    || coord.inner.lock().phase != WindowPhase::Expanded
+                {
+                    return;
+                }
                 if !win_shell::is_window_foreground(hwnd_raw) {
-                    tracing::warn!("Windows did not grant foreground focus after 50ms retry");
+                    let app_focus = app_clone.clone();
+                    let _ = app_clone.run_on_main_thread(move || {
+                        if let Ok(win) = main_window(&app_focus) {
+                            let _ = win.set_focus();
+                        }
+                    });
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if !win_shell::is_window_or_owned_foreground(hwnd_raw) {
+                        tracing::warn!("Windows did not grant foreground focus after 50ms retry");
+                    } else {
+                        saw_foreground = true;
+                    }
+                } else {
+                    saw_foreground = true;
+                }
+            }
+
+            let fallback_initial_fg = win_shell::get_foreground_hwnd();
+
+            // Watch Win32 foreground ownership while expanded as a reliable fallback in case
+            // WebView2/tao swallows `WindowEvent::Focused(false)` on Windows.
+            loop {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                let coord = app_clone.state::<WindowCoordinator>();
+                if coord.epoch.load(Ordering::SeqCst) != expand_epoch {
+                    break;
+                }
+                let (phase, is_dragging, grace_elapsed) = {
+                    let state = coord.inner.lock();
+                    let elapsed = state
+                        .last_expand_instant
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(BLUR_GRACE_MS));
+                    (state.phase, state.drag_session.is_some(), elapsed)
+                };
+                if phase != WindowPhase::Expanded {
+                    break;
+                }
+                if is_dragging
+                    || coord.is_applying_layout.load(Ordering::Acquire)
+                    || coord.dialog_open_count.load(Ordering::Acquire) > 0
+                    || coord.is_pinned()
+                {
+                    continue;
+                }
+
+                let cfg_mgr = app_clone.state::<ConfigManager>();
+                if !cfg_mgr.snapshot().auto_collapse_on_blur {
+                    continue;
+                }
+
+                if win_shell::is_window_or_owned_foreground(hwnd_raw) {
+                    saw_foreground = true;
+                    continue;
+                }
+
+                if !grace_elapsed {
+                    continue;
+                }
+
+                let clicked_outside_while_unfocused = if !saw_foreground {
+                    win_shell::get_foreground_hwnd() != fallback_initial_fg
+                        || (win_shell::is_primary_mouse_button_down()
+                            && is_cursor_outside_hwnd(hwnd_raw))
+                } else {
+                    false
+                };
+
+                if saw_foreground || clicked_outside_while_unfocused {
+                    let app_blur = app_clone.clone();
+                    let _ = app_clone.run_on_main_thread(move || {
+                        let coord = app_blur.state::<WindowCoordinator>();
+                        let cfg_mgr = app_blur.state::<ConfigManager>();
+                        coord.handle_window_blur(&app_blur, &cfg_mgr);
+                    });
+                    break;
                 }
             }
         });
@@ -1129,6 +1197,16 @@ fn monitor_identifier(mon: &Monitor, idx: usize) -> String {
 
 fn monitors_match(a: &Monitor, b: &Monitor) -> bool {
     a.position() == b.position() && a.size() == b.size() && a.name() == b.name()
+}
+
+fn is_cursor_outside_hwnd(hwnd_raw: isize) -> bool {
+    let Ok((cx, cy)) = win_shell::get_cursor_pos() else {
+        return false;
+    };
+    let Some(rect) = win_shell::get_window_rect(hwnd_raw) else {
+        return false;
+    };
+    cx < rect.left || cx >= rect.right || cy < rect.top || cy >= rect.bottom
 }
 
 #[cfg(test)]

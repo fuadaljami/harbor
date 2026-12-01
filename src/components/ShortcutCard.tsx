@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { GripVertical, MoreHorizontal, Pin } from "lucide-react";
+import { GripVertical, MoreHorizontal, Pin, Settings, Trash2 } from "lucide-react";
 import type { DockItem } from "../types/dock";
 
 interface ShortcutCardProps {
@@ -62,6 +62,19 @@ function getSubtitle(item: DockItem): string {
   const clean = item.path.replace(/^"+|"+$/g, "");
   const parts = clean.split(/[\\/]/);
   return parts[parts.length - 1] || clean;
+}
+
+function getVirtualFallbackIcon(
+  rawPath: string,
+): "settings" | "recycle_bin" | null {
+  const normalized = rawPath.trim().replace(/^"+|"+$/g, "").toLowerCase();
+  if (normalized.startsWith("ms-settings:")) {
+    return "settings";
+  }
+  if (normalized === "shell:recyclebinfolder") {
+    return "recycle_bin";
+  }
+  return null;
 }
 
 export function ShortcutCard({
@@ -131,6 +144,7 @@ export function ShortcutCard({
   };
 
   const showImg = iconUrl !== null && !imgBroken;
+  const virtualFallback = showImg ? null : getVirtualFallbackIcon(item.path);
 
   return (
     <div
@@ -163,6 +177,16 @@ export function ShortcutCard({
             alt=""
             onError={() => setImgBroken(true)}
             className="w-[22px] h-[22px] object-contain pointer-events-none"
+          />
+        ) : virtualFallback === "settings" ? (
+          <Settings
+            className="w-[18px] h-[18px] text-harbor-textSecondary"
+            strokeWidth={1.75}
+          />
+        ) : virtualFallback === "recycle_bin" ? (
+          <Trash2
+            className="w-[18px] h-[18px] text-harbor-textSecondary"
+            strokeWidth={1.75}
           />
         ) : (
           <span

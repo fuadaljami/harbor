@@ -1,4 +1,5 @@
 export type DockEdge = "Left" | "Right";
+export type EdgeHandleStyle = "chevron" | "anchor";
 export type Category = "Games" | "Apps" | "Tools";
 export type ItemSource = "Manual" | "Steam" | "StartMenu" | "System";
 export type SystemToolKind = "taskmgr" | "terminal" | "lock";
@@ -23,6 +24,7 @@ export interface DockItem {
 export interface DockConfig {
   schema_version: number;
   edge: DockEdge;
+  handle_style: EdgeHandleStyle;
   monitor_name: string | null;
   top_position: number;
   auto_collapse_on_launch: boolean;
@@ -117,6 +119,7 @@ export interface UpdateItemInput {
 
 export interface SettingsUpdate {
   edge: DockEdge;
+  handle_style: EdgeHandleStyle;
   monitor_name: string | null;
   auto_collapse_on_launch: boolean;
   auto_collapse_on_blur: boolean;

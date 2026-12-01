@@ -17,6 +17,15 @@ pub enum DockEdge {
     Right,
 }
 
+/// Visual style for the collapsed edge handle tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeHandleStyle {
+    #[default]
+    Chevron,
+    Anchor,
+}
+
 /// Launcher item category shown in the rail and section headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Category {
@@ -170,6 +179,8 @@ pub struct DockConfig {
     #[serde(default)]
     pub edge: DockEdge,
     #[serde(default)]
+    pub handle_style: EdgeHandleStyle,
+    #[serde(default)]
     pub monitor_name: Option<String>,
     #[serde(default = "default_top_position")]
     pub top_position: f64,
@@ -196,6 +207,7 @@ impl Default for DockConfig {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             edge: DockEdge::Left,
+            handle_style: EdgeHandleStyle::Chevron,
             monitor_name: None,
             top_position: DEFAULT_TOP_POSITION,
             auto_collapse_on_launch: true,

@@ -530,6 +530,11 @@ fn collect_core_windows_utilities() -> Vec<DockItem> {
         "Windows Settings",
     ));
     specs.push((
+        "Recycle Bin",
+        PathBuf::from("shell:RecycleBinFolder"),
+        "Windows Recycle Bin",
+    ));
+    specs.push((
         "Calculator",
         system32.join("calc.exe"),
         "Windows Calculator",
@@ -2025,5 +2030,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn collect_core_windows_utilities_includes_recycle_bin_and_settings() {
+        let utils = collect_core_windows_utilities();
+        let Some(recycle) = utils.iter().find(|item| item.path == "shell:RecycleBinFolder") else {
+            panic!("Recycle Bin should be included in built-in system utilities");
+        };
+        assert_eq!(recycle.name, "Recycle Bin");
+        assert_eq!(recycle.category, Category::Tools);
+        assert_eq!(recycle.source, ItemSource::System);
+        assert_eq!(recycle.id, derive_scanned_id("shell:recyclebinfolder"));
+
+        let Some(settings) = utils.iter().find(|item| item.path == "ms-settings:") else {
+            panic!("Settings should be included in built-in system utilities");
+        };
+        assert_eq!(settings.category, Category::Tools);
+        assert_eq!(settings.source, ItemSource::System);
+    }
+
+    #[test]
+    fn virtual_system_targets_are_never_flagged_missing() {
+        let mut config = DockConfig::default();
+        config.items.push(DockItem {
+            id: "sys_recycle_bin".to_owned(),
+            name: "Recycle Bin".to_owned(),
+            path: "shell:RecycleBinFolder".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: "Windows Recycle Bin".to_owned(),
+            category: Category::Tools,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::System,
+            steam_app_id: None,
+            launch_count: 0,
+        });
+        config.items.push(DockItem {
+            id: "sys_settings".to_owned(),
+            name: "Settings".to_owned(),
+            path: "ms-settings:".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: "Windows Settings".to_owned(),
+            category: Category::Tools,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::System,
+            steam_app_id: None,
+            launch_count: 0,
+        });
+        config.items.push(DockItem {
+            id: "missing_exe".to_owned(),
+            name: "Missing Tool".to_owned(),
+            path: "C:\\NonExistent\\missing.exe".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Tools,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::System,
+            steam_app_id: None,
+            launch_count: 0,
+        });
+
+        let host = FakeHost::all_available();
+        let scan = ScanOutput {
+            discovered: Vec::new(),
+            steam_root_available: false,
+            unavailable_steam_roots: Vec::new(),
+            failed_scan_paths: Vec::new(),
+            steam_vdf_failed: false,
+            steam_incomplete_roots: Vec::new(),
+        };
+        let discovered_steam = HashMap::new();
+        let missing = compute_missing_ids(&config, &scan, &discovered_steam, &host);
+        assert_eq!(missing, vec!["missing_exe".to_owned()]);
     }
 }

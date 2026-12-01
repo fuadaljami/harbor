@@ -532,6 +532,7 @@ mod tests {
 
         let snap = manager.snapshot();
         assert_eq!(snap.schema_version, 1);
+        assert_eq!(snap.handle_style, crate::models::EdgeHandleStyle::Chevron);
         assert!(!snap.auto_collapse_on_blur);
         assert!(snap.start_with_windows);
         assert_eq!(snap.selected_category, "Games");
@@ -686,6 +687,44 @@ mod tests {
         let snap = manager.snapshot();
         assert_eq!(snap.edge, DockEdge::Left);
         assert!(!snap.items[0].pinned);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn handle_style_defaults_to_chevron_and_round_trips_anchor() -> AppResult<()> {
+        use crate::models::EdgeHandleStyle;
+
+        let root = make_temp_dir("handle_style_round_trip")?;
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::write(exe_dir.join("portable.flag"), b"")?;
+
+        let paths = AppPaths::resolve_from(&exe_dir, None)?;
+        paths.ensure_dirs()?;
+
+        let legacy_json = r#"{
+  "schema_version": 1,
+  "edge": "Right",
+  "top_position": 120.0
+}"#;
+        std::fs::write(&paths.config_path, legacy_json)?;
+
+        let (manager, _) = ConfigManager::load_or_init(paths.clone())?;
+        assert_eq!(manager.snapshot().handle_style, EdgeHandleStyle::Chevron);
+
+        manager.update_and_save(|cfg| {
+            cfg.handle_style = EdgeHandleStyle::Anchor;
+            Ok(())
+        })?;
+        drop(manager);
+
+        let raw = std::fs::read_to_string(&paths.config_path)?;
+        assert!(raw.contains(r#""handle_style": "anchor""#));
+
+        let (reloaded, _) = ConfigManager::load_or_init(paths)?;
+        assert_eq!(reloaded.snapshot().handle_style, EdgeHandleStyle::Anchor);
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

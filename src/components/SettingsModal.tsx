@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Anchor,
+  ChevronLeft,
+  ChevronRight,
   HardDrive,
   Keyboard,
   Monitor,
@@ -13,6 +16,7 @@ import { ipc, parseAppError } from "../lib/ipc";
 import type {
   DockConfig,
   DockEdge,
+  EdgeHandleStyle,
   MonitorDescriptor,
   SettingsUpdate,
 } from "../types/dock";
@@ -24,10 +28,12 @@ interface SettingsModalProps {
   hotkeyWarning: string | null;
   isPortable: boolean;
   isRescanning: boolean;
+  missingIds: string[];
   onClose: () => void;
   onRecordingChange?: (recording: boolean) => void;
   onSaveSettings: (settings: SettingsUpdate) => Promise<void>;
   onRescan: () => Promise<string[]>;
+  onRemoveMissingItem: (id: string) => Promise<void>;
   onDismissMissing: (ids: string[]) => Promise<void>;
   onResetDefaults: () => Promise<void>;
 }
@@ -39,14 +45,19 @@ export function SettingsModal({
   hotkeyWarning,
   isPortable,
   isRescanning,
+  missingIds,
   onClose,
   onRecordingChange,
   onSaveSettings,
   onRescan,
+  onRemoveMissingItem,
   onDismissMissing,
   onResetDefaults,
 }: SettingsModalProps) {
   const [edge, setEdge] = useState<DockEdge>(config.edge);
+  const [handleStyle, setHandleStyle] = useState<EdgeHandleStyle>(
+    config.handle_style,
+  );
   const [monitorName, setMonitorName] = useState<string>(
     config.monitor_name ?? "",
   );
@@ -63,11 +74,18 @@ export function SettingsModal({
     config.start_with_windows,
   );
   const [liveMonitors, setLiveMonitors] = useState<MonitorDescriptor[]>(monitors);
-  const [missingIds, setMissingIds] = useState<string[]>([]);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [removingAll, setRemovingAll] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const prevIsOpenRef = useRef(false);
+
+  const missingItems = useMemo(() => {
+    if (missingIds.length === 0) return [];
+    const idSet = new Set(missingIds);
+    return config.items.filter((item) => idSet.has(item.id));
+  }, [config.items, missingIds]);
 
   useEffect(() => {
     const wasOpen = prevIsOpenRef.current;
@@ -75,6 +93,7 @@ export function SettingsModal({
     if (!isOpen || wasOpen) return;
 
     setEdge(config.edge);
+    setHandleStyle(config.handle_style);
     setMonitorName(config.monitor_name ?? "");
     setGlobalHotkey(config.global_hotkey);
     setRecordingHotkey(false);
@@ -83,7 +102,8 @@ export function SettingsModal({
     setAlwaysOnTop(config.always_on_top);
     setStartWithWindows(config.start_with_windows);
     setLiveMonitors(monitors);
-    setMissingIds([]);
+    setRemovingId(null);
+    setRemovingAll(false);
     setConfirmReset(false);
     setErrorMsg(null);
     setSaving(false);
@@ -134,6 +154,7 @@ export function SettingsModal({
     try {
       await onSaveSettings({
         edge,
+        handle_style: handleStyle,
         monitor_name: monitorName.trim() || null,
         auto_collapse_on_launch: autoCollapseOnLaunch,
         auto_collapse_on_blur: autoCollapseOnBlur,
@@ -152,19 +173,35 @@ export function SettingsModal({
   const handleRescanClick = async () => {
     setErrorMsg(null);
     try {
-      const ids = await onRescan();
-      setMissingIds(ids);
+      await onRescan();
     } catch (err) {
       setErrorMsg(parseAppError(err).message);
     }
   };
 
-  const handleDismissMissingClick = async () => {
+  const handleRemoveMissingItemClick = async (id: string) => {
+    setErrorMsg(null);
+    setRemovingId(id);
     try {
-      await onDismissMissing(missingIds);
-      setMissingIds([]);
+      await onRemoveMissingItem(id);
     } catch (err) {
       setErrorMsg(parseAppError(err).message);
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
+  const handleRemoveAllMissingClick = async () => {
+    const ids = missingItems.map((item) => item.id);
+    if (ids.length === 0) return;
+    setErrorMsg(null);
+    setRemovingAll(true);
+    try {
+      await onDismissMissing(ids);
+    } catch (err) {
+      setErrorMsg(parseAppError(err).message);
+    } finally {
+      setRemovingAll(false);
     }
   };
 
@@ -174,7 +211,6 @@ export function SettingsModal({
     try {
       await onResetDefaults();
       setConfirmReset(false);
-      setMissingIds([]);
     } catch (err) {
       setErrorMsg(parseAppError(err).message);
     } finally {
@@ -269,6 +305,43 @@ export function SettingsModal({
                   }`}
                 >
                   {side} Edge
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <span className="block text-[11px] font-semibold uppercase tracking-wider text-harbor-textMuted mb-1.5">
+              Edge Handle Style
+            </span>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  {
+                    value: "chevron",
+                    label: "Chevron",
+                    Icon: edge === "Right" ? ChevronLeft : ChevronRight,
+                  },
+                  {
+                    value: "anchor",
+                    label: "Anchor",
+                    Icon: Anchor,
+                  },
+                ] as const
+              ).map(({ value, label, Icon }) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setHandleStyle(value)}
+                  aria-pressed={handleStyle === value}
+                  className={`py-1.5 px-2.5 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                    handleStyle === value
+                      ? "bg-harbor-blurple text-white"
+                      : "bg-harbor-rail text-harbor-textSecondary hover:bg-harbor-hover hover:text-harbor-textPrimary"
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>{label}</span>
                 </button>
               ))}
             </div>
@@ -419,27 +492,57 @@ export function SettingsModal({
               )}
             </div>
 
-            {missingIds.length > 0 && (
-              <div className="p-2.5 rounded-md bg-harbor-rail border border-harbor-warning/40 flex items-center justify-between gap-2">
-                <span className="text-[11.5px] text-harbor-textSecondary">
-                  {missingIds.length} missing discovered{" "}
-                  {missingIds.length === 1 ? "entry" : "entries"} detected.
-                </span>
-                <div className="flex items-center gap-1 shrink-0">
+            {missingItems.length > 0 && (
+              <div className="p-2.5 rounded-md bg-harbor-rail border border-harbor-warning/40 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle
+                      className="w-3.5 h-3.5 text-harbor-warning shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-harbor-warning">
+                      Missing Shortcuts ({missingItems.length})
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => void handleDismissMissingClick()}
-                    className="px-2 py-1 rounded bg-harbor-danger/20 hover:bg-harbor-danger text-harbor-danger hover:text-white text-[11px] font-medium transition-colors"
+                    disabled={saving || removingAll || removingId !== null}
+                    onClick={() => void handleRemoveAllMissingClick()}
+                    className="px-2 py-1 rounded bg-harbor-danger/20 hover:bg-harbor-danger text-harbor-danger hover:text-white text-[11px] font-medium shrink-0 disabled:opacity-50 transition-colors"
                   >
-                    Remove Missing
+                    {removingAll ? "Removing..." : "Remove All"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setMissingIds([])}
-                    className="px-2 py-1 rounded bg-harbor-hover text-harbor-textSecondary text-[11px] font-medium"
-                  >
-                    Keep
-                  </button>
+                </div>
+
+                <div className="max-h-36 overflow-y-auto flex flex-col gap-1.5 pr-0.5">
+                  {missingItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="px-2 py-1.5 rounded bg-harbor-panel border border-white/[0.05] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[12px] font-medium text-harbor-textPrimary truncate">
+                          {item.name}
+                        </div>
+                        <div
+                          title={item.path}
+                          className="text-[10.5px] text-harbor-textMuted truncate"
+                        >
+                          {item.path}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving || removingAll || removingId !== null}
+                        onClick={() =>
+                          void handleRemoveMissingItemClick(item.id)
+                        }
+                        className="px-2 py-1 rounded bg-harbor-hover hover:bg-harbor-danger text-harbor-textSecondary hover:text-white text-[11px] font-medium shrink-0 disabled:opacity-50 transition-colors"
+                      >
+                        {removingId === item.id ? "Removing..." : "Remove"}
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}

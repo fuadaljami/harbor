@@ -10,7 +10,7 @@ use crate::config::ConfigManager;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     build_target_dedup_key, normalize_path_key, Category, DockConfig, DockEdge, DockItem,
-    ItemSource, RescanResult,
+    EdgeHandleStyle, ItemSource, RescanResult,
 };
 use crate::scanner::{
     discover_live, generate_manual_id, merge_discovered_items, ScanOutput, WindowsScanHost,
@@ -77,6 +77,8 @@ pub struct UpdateItemInput {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettingsUpdate {
     pub edge: DockEdge,
+    #[serde(default)]
+    pub handle_style: EdgeHandleStyle,
     pub monitor_name: Option<String>,
     pub auto_collapse_on_launch: bool,
     pub auto_collapse_on_blur: bool,
@@ -656,6 +658,7 @@ pub fn update_settings(
         || {
             config_mgr.update_and_save(|cfg| {
                 cfg.edge = settings.edge;
+                cfg.handle_style = settings.handle_style;
                 cfg.monitor_name = normalize_optional_string(settings.monitor_name.clone());
                 cfg.auto_collapse_on_launch = settings.auto_collapse_on_launch;
                 cfg.auto_collapse_on_blur = settings.auto_collapse_on_blur;
