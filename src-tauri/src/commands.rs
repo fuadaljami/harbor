@@ -13,7 +13,7 @@ use crate::models::{
     ItemSource, RescanResult,
 };
 use crate::scanner::{
-    discover_live, generate_manual_id, merge_discovered_items, WindowsScanHost,
+    discover_live, generate_manual_id, merge_discovered_items, ScanOutput, WindowsScanHost,
 };
 use crate::win_shell::{self, is_non_file_uri, WinShell};
 use crate::window_manager::{
@@ -550,6 +550,18 @@ pub async fn reset_to_defaults(
     };
 
     let scan = discover_live(&shell).await;
+    reset_to_defaults_from_scan(&config_mgr, scan)
+}
+
+fn reset_to_defaults_from_scan(
+    config_mgr: &ConfigManager,
+    scan: ScanOutput,
+) -> AppResult<DockConfig> {
+    if let Some(warning) = scan.incomplete_warning() {
+        return Err(AppError::Config(format!(
+            "Reset aborted to protect your existing shortcuts: {warning}"
+        )));
+    }
     config_mgr.reset_to_discovered(scan.discovered)
 }
 
@@ -602,39 +614,63 @@ pub fn update_settings(
     let prev_registered = coord.registered_hotkey();
     let need_rebind =
         new_hotkey != old_cfg.global_hotkey || prev_registered.as_deref() != Some(new_hotkey.as_str());
+    let need_startup_change = settings.start_with_windows != old_cfg.start_with_windows;
+
+    let gs = app.global_shortcut();
+    let updated_cfg = apply_settings_with_rollback(
+        need_rebind,
+        need_startup_change,
+        || {
+            if let Some(prev) = prev_registered.as_deref() {
+                if let Err(err) = gs.unregister(prev) {
+                    tracing::warn!(hotkey = %prev, error = %err, "Failed to unregister previous hotkey");
+                }
+            }
+            if let Err(err) = gs.register(new_hotkey.as_str()) {
+                if let Some(prev) = prev_registered.as_deref() {
+                    if let Err(rb_err) = gs.register(prev) {
+                        tracing::error!(
+                            hotkey = %prev,
+                            error = %rb_err,
+                            "Failed to restore previous hotkey after registration error"
+                        );
+                    }
+                }
+                return Err(AppError::Hotkey(format!(
+                    "Failed to register global shortcut '{new_hotkey}': {err}"
+                )));
+            }
+            Ok(())
+        },
+        || {
+            let _ = gs.unregister(new_hotkey.as_str());
+            if let Some(prev) = prev_registered.as_deref() {
+                gs.register(prev).map_err(|err| {
+                    AppError::Hotkey(format!("Failed to restore hotkey '{prev}': {err}"))
+                })?;
+            }
+            Ok(())
+        },
+        || win_shell::set_start_with_windows(settings.start_with_windows),
+        || win_shell::set_start_with_windows(old_cfg.start_with_windows),
+        || {
+            config_mgr.update_and_save(|cfg| {
+                cfg.edge = settings.edge;
+                cfg.monitor_name = normalize_optional_string(settings.monitor_name.clone());
+                cfg.auto_collapse_on_launch = settings.auto_collapse_on_launch;
+                cfg.auto_collapse_on_blur = settings.auto_collapse_on_blur;
+                cfg.always_on_top = settings.always_on_top;
+                cfg.start_with_windows = settings.start_with_windows;
+                cfg.global_hotkey = new_hotkey.clone();
+                Ok(cfg.clone())
+            })
+        },
+    )?;
 
     if need_rebind {
-        let gs = app.global_shortcut();
-        if let Some(prev) = prev_registered.as_deref() {
-            let _ = gs.unregister(prev);
-        }
-        if let Err(err) = gs.register(new_hotkey.as_str()) {
-            // Roll back previous shortcut so user is never left without their working hotkey.
-            if let Some(prev) = prev_registered.as_deref() {
-                let _ = gs.register(prev);
-            }
-            return Err(AppError::Hotkey(format!(
-                "Failed to register global shortcut '{new_hotkey}': {err}"
-            )));
-        }
-        coord.set_hotkey_state(Some(new_hotkey.clone()), None);
+        coord.set_hotkey_state(Some(new_hotkey), None);
         let _ = app.emit(EVENT_HOTKEY_WARNING, Option::<String>::None);
     }
-
-    if settings.start_with_windows != old_cfg.start_with_windows {
-        win_shell::set_start_with_windows(settings.start_with_windows)?;
-    }
-
-    let updated_cfg = config_mgr.update_and_save(|cfg| {
-        cfg.edge = settings.edge;
-        cfg.monitor_name = normalize_optional_string(settings.monitor_name);
-        cfg.auto_collapse_on_launch = settings.auto_collapse_on_launch;
-        cfg.auto_collapse_on_blur = settings.auto_collapse_on_blur;
-        cfg.always_on_top = settings.always_on_top;
-        cfg.start_with_windows = settings.start_with_windows;
-        cfg.global_hotkey = new_hotkey;
-        Ok(cfg.clone())
-    })?;
 
     if updated_cfg.edge != old_cfg.edge {
         coord.update_tray_edge_label(updated_cfg.edge);
@@ -648,6 +684,75 @@ pub fn update_settings(
         layout,
         hotkey_warning,
     })
+}
+
+fn apply_settings_with_rollback<FHotkey, FHotkeyRollback, FStartup, FStartupRollback, FSave, T>(
+    need_rebind: bool,
+    need_startup_change: bool,
+    apply_hotkey: FHotkey,
+    rollback_hotkey: FHotkeyRollback,
+    apply_startup: FStartup,
+    rollback_startup: FStartupRollback,
+    save_config: FSave,
+) -> AppResult<T>
+where
+    FHotkey: FnOnce() -> AppResult<()>,
+    FHotkeyRollback: FnOnce() -> AppResult<()>,
+    FStartup: FnOnce() -> AppResult<()>,
+    FStartupRollback: FnOnce() -> AppResult<()>,
+    FSave: FnOnce() -> AppResult<T>,
+{
+    if need_rebind {
+        apply_hotkey()?;
+    }
+
+    if need_startup_change {
+        if let Err(err) = apply_startup() {
+            let mut rollback_errs = Vec::new();
+            if need_rebind {
+                if let Err(rb_err) = rollback_hotkey() {
+                    tracing::error!(error = %rb_err, "Failed to roll back global hotkey after startup failure");
+                    rollback_errs.push(format!("hotkey rollback failed: {rb_err}"));
+                }
+            }
+            return Err(attach_rollback_errors(err, &rollback_errs));
+        }
+    }
+
+    match save_config() {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let mut rollback_errs = Vec::new();
+            if need_startup_change {
+                if let Err(rb_err) = rollback_startup() {
+                    tracing::error!(error = %rb_err, "Failed to roll back startup setting after save failure");
+                    rollback_errs.push(format!("startup rollback failed: {rb_err}"));
+                }
+            }
+            if need_rebind {
+                if let Err(rb_err) = rollback_hotkey() {
+                    tracing::error!(error = %rb_err, "Failed to roll back global hotkey after save failure");
+                    rollback_errs.push(format!("hotkey rollback failed: {rb_err}"));
+                }
+            }
+            Err(attach_rollback_errors(err, &rollback_errs))
+        }
+    }
+}
+
+fn attach_rollback_errors(err: AppError, rollback_errs: &[String]) -> AppError {
+    if rollback_errs.is_empty() {
+        return err;
+    }
+    let suffix = rollback_errs.join("; ");
+    match err {
+        AppError::Io(io_err) => AppError::Config(format!("{io_err} ({suffix})")),
+        AppError::Json(json_err) => AppError::Config(format!("{json_err} ({suffix})")),
+        AppError::Config(msg) => AppError::Config(format!("{msg} ({suffix})")),
+        AppError::Shell(msg) => AppError::Shell(format!("{msg} ({suffix})")),
+        AppError::Hotkey(msg) => AppError::Hotkey(format!("{msg} ({suffix})")),
+        other => AppError::Config(format!("{other} ({suffix})")),
+    }
 }
 
 #[tauri::command]
@@ -958,5 +1063,136 @@ mod tests {
         assert_eq!(skipped, 1);
         assert_eq!(cfg.items.len(), 2);
         assert_ne!(cfg.items[0].id, cfg.items[1].id);
+    }
+
+    #[test]
+    fn reset_to_defaults_aborts_without_wiping_items_on_incomplete_scan() -> AppResult<()> {
+        let root = make_temp_dir("reset_incomplete")?;
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::write(exe_dir.join("portable.flag"), b"")?;
+
+        let paths = AppPaths::resolve_from(&exe_dir, None)?;
+        let (manager, _) = ConfigManager::load_or_init(paths)?;
+        let item = DockItem {
+            id: "saved-1".to_owned(),
+            name: "Saved App".to_owned(),
+            path: "C:\\Apps\\saved.exe".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Apps,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: true,
+            source: ItemSource::Manual,
+            steam_app_id: None,
+            launch_count: 2,
+        };
+        manager.add_manual_item(item.clone())?;
+        manager.update_and_save(|cfg| {
+            cfg.dismissed.push("c:\\apps\\dismissed.exe".to_owned());
+            Ok(())
+        })?;
+
+        let incomplete_scan = ScanOutput {
+            discovered: Vec::new(),
+            steam_root_available: false,
+            unavailable_steam_roots: Vec::new(),
+            failed_scan_paths: vec![PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu")],
+            steam_vdf_failed: false,
+            steam_incomplete_roots: Vec::new(),
+        };
+
+        let res = reset_to_defaults_from_scan(&manager, incomplete_scan);
+        assert!(res.is_err());
+
+        let snap = manager.snapshot();
+        assert_eq!(snap.items, vec![item]);
+        assert_eq!(snap.dismissed, vec!["c:\\apps\\dismissed.exe".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_update_rolls_back_hotkey_and_startup_on_failure() {
+        use std::cell::{Cell, RefCell};
+
+        let live_hotkey = RefCell::new("Alt+Shift+Space".to_owned());
+        let live_startup = Cell::new(false);
+
+        // 1. Startup change fails after hotkey rebind -> hotkey must roll back, original error preserved.
+        let err1 = match apply_settings_with_rollback::<_, _, _, _, _, ()>(
+            true,
+            true,
+            || {
+                *live_hotkey.borrow_mut() = "Ctrl+Alt+H".to_owned();
+                Ok(())
+            },
+            || {
+                *live_hotkey.borrow_mut() = "Alt+Shift+Space".to_owned();
+                Ok(())
+            },
+            || Err(AppError::Shell("Registry access denied".to_owned())),
+            || {
+                live_startup.set(false);
+                Ok(())
+            },
+            || Ok(()),
+        ) {
+            Ok(()) => panic!("expected startup error"),
+            Err(e) => e,
+        };
+        assert_eq!(*live_hotkey.borrow(), "Alt+Shift+Space");
+        assert!(!live_startup.get());
+        assert!(err1.to_string().contains("Registry access denied"));
+
+        // 2. Save fails after both hotkey and startup succeeded -> both must roll back.
+        let err2 = match apply_settings_with_rollback::<_, _, _, _, _, ()>(
+            true,
+            true,
+            || {
+                *live_hotkey.borrow_mut() = "Ctrl+Alt+H".to_owned();
+                Ok(())
+            },
+            || {
+                *live_hotkey.borrow_mut() = "Alt+Shift+Space".to_owned();
+                Ok(())
+            },
+            || {
+                live_startup.set(true);
+                Ok(())
+            },
+            || {
+                live_startup.set(false);
+                Ok(())
+            },
+            || Err(AppError::Config("Disk full".to_owned())),
+        ) {
+            Ok(()) => panic!("expected config save error"),
+            Err(e) => e,
+        };
+        assert_eq!(*live_hotkey.borrow(), "Alt+Shift+Space");
+        assert!(!live_startup.get());
+        assert!(err2.to_string().contains("Disk full"));
+
+        // 3. Rollback failure is reported while preserving the original error.
+        let err3 = match apply_settings_with_rollback::<_, _, _, _, _, ()>(
+            true,
+            true,
+            || Ok(()),
+            || Err(AppError::Hotkey("restore failed".to_owned())),
+            || Ok(()),
+            || Ok(()),
+            || Err(AppError::Config("Save failed".to_owned())),
+        ) {
+            Ok(()) => panic!("expected config save error"),
+            Err(e) => e,
+        };
+        let msg3 = err3.to_string();
+        assert!(msg3.contains("Save failed"));
+        assert!(msg3.contains("hotkey rollback failed"));
     }
 }

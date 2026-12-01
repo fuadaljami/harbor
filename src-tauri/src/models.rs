@@ -235,6 +235,8 @@ fn default_selected_category() -> String {
 pub struct RescanResult {
     pub added: usize,
     pub missing_ids: Vec<String>,
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 #[cfg(test)]

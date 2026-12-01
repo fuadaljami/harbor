@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useDockHorizontalBounds } from "../lib/dockBounds";
+import { getNextMenuFocusIndex, isMenuNavKey } from "../lib/menuNav";
 import type { Category, DockItem } from "../types/dock";
 
 interface ContextMenuProps {
@@ -61,6 +62,7 @@ export function ContextMenu({
   onRemove,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const triggerElementRef = useRef<HTMLElement | null>(null);
   const getDockBounds = useDockHorizontalBounds();
   const [pos, setPos] = useState<{ left: number; top: number }>({
     left: x,
@@ -87,6 +89,23 @@ export function ContextMenu({
   }, [x, y, item.id, getDockBounds]);
 
   useEffect(() => {
+    triggerElementRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const getEnabledItems = (): HTMLElement[] => {
+      if (!menuRef.current) return [];
+      return Array.from(
+        menuRef.current.querySelectorAll<HTMLElement>(
+          '[role="menuitem"]:not([disabled])',
+        ),
+      );
+    };
+
+    const firstEnabled = getEnabledItems()[0];
+    firstEnabled?.focus();
+
     const handlePointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         onClose();
@@ -94,8 +113,27 @@ export function ContextMenu({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+      if (isMenuNavKey(e.key)) {
+        const items = getEnabledItems();
+        if (items.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const active =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        const currentIndex = active ? items.indexOf(active) : -1;
+        const nextIndex = getNextMenuFocusIndex(
+          items.length,
+          currentIndex,
+          e.key,
+        );
+        items[nextIndex]?.focus();
       }
     };
     const handleBlur = () => onClose();
@@ -107,6 +145,10 @@ export function ContextMenu({
       window.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("blur", handleBlur);
+      const trigger = triggerElementRef.current;
+      if (trigger && trigger.isConnected && document.hasFocus()) {
+        trigger.focus();
+      }
     };
   }, [onClose]);
 
@@ -204,6 +246,7 @@ export function ContextMenu({
               <button
                 key={cat}
                 type="button"
+                role="menuitem"
                 disabled={isCurrent}
                 onClick={() => {
                   onClose();

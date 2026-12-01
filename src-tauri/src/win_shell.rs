@@ -39,8 +39,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, 
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Programs, IShellItemImageFactory, IShellLinkW,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
-    KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics, MessageBoxW,
@@ -417,7 +417,12 @@ impl WinShell {
         };
 
         match tokio::time::timeout(Duration::from_secs(ICON_TIMEOUT_SECS), fut).await {
-            Ok(Ok(result)) => Ok(result),
+            Ok(Ok(result)) => {
+                if self.negative_cache.read().contains(&neg_key) {
+                    self.negative_cache.write().remove(&neg_key);
+                }
+                Ok(result)
+            }
             Ok(Err(err)) => {
                 tracing::warn!(
                     path = %trimmed,
@@ -1049,9 +1054,15 @@ fn launch_target_sync(
     let working_dir_wide =
         resolve_launch_working_dir(target, working_dir).map(|p| to_wide_null(&p.to_string_lossy()));
 
+    let f_mask = if is_non_file_uri(target) {
+        SEE_MASK_FLAG_NO_UI
+    } else {
+        SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC
+    };
+
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
+        fMask: f_mask,
         hwnd: HWND::default(),
         lpVerb: verb_wide
             .as_ref()

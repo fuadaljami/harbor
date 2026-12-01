@@ -1,14 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { applyIconFetchOutcome, type IconEntry } from "../lib/iconCache";
 import { ipc } from "../lib/ipc";
 import type { DockItem } from "../types/dock";
 
 const MAX_CONCURRENT_ICON_FETCHES = 6;
-
-interface IconEntry {
-  signature: string;
-  url: string | null;
-  status: "loading" | "ready";
-}
 
 interface QueuedRequest {
   id: string;
@@ -91,35 +86,28 @@ export function useIconStore(items: DockItem[]) {
         .getItemIcon(nextReq.id)
         .then((filePath) => {
           if (!mountedRef.current) return;
-          const latest = entriesRef.current[nextReq.id];
-          // Drop stale result if the item's signature changed while fetching.
-          if (latest && latest.signature !== nextReq.signature) {
-            return;
-          }
           const resolvedUrl = ipc.toAssetUrl(filePath);
-          const readyEntry: IconEntry = {
-            signature: nextReq.signature,
-            url: resolvedUrl,
-            status: "ready",
-          };
-          entriesRef.current = {
-            ...entriesRef.current,
-            [nextReq.id]: readyEntry,
-          };
-          setEntries(entriesRef.current);
+          const nextEntries = applyIconFetchOutcome(
+            entriesRef.current,
+            nextReq.id,
+            nextReq.signature,
+            resolvedUrl,
+          );
+          if (!nextEntries) return;
+          entriesRef.current = nextEntries;
+          setEntries(nextEntries);
         })
         .catch(() => {
           if (!mountedRef.current) return;
-          const fallbackEntry: IconEntry = {
-            signature: nextReq.signature,
-            url: null,
-            status: "ready",
-          };
-          entriesRef.current = {
-            ...entriesRef.current,
-            [nextReq.id]: fallbackEntry,
-          };
-          setEntries(entriesRef.current);
+          const nextEntries = applyIconFetchOutcome(
+            entriesRef.current,
+            nextReq.id,
+            nextReq.signature,
+            null,
+          );
+          if (!nextEntries) return;
+          entriesRef.current = nextEntries;
+          setEntries(nextEntries);
         })
         .finally(() => {
           inFlightRef.current = Math.max(0, inFlightRef.current - 1);

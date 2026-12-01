@@ -136,7 +136,8 @@ export function ShortcutCard({
     <div
       ref={setCombinedRef}
       style={style}
-      role="button"
+      role="group"
+      aria-label={item.name}
       tabIndex={-1}
       data-shortcut-id={item.id}
       onClick={(e) => {

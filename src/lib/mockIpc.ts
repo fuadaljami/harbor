@@ -417,6 +417,7 @@ export function createMockIpc(): HarborIpc {
       layoutListeners.add(handler);
       return () => layoutListeners.delete(handler);
     },
+    onConfigUpdated: async () => () => {},
     onRequestCollapse: async (handler) => {
       collapseListeners.add(handler);
       return () => collapseListeners.delete(handler);

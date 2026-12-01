@@ -273,6 +273,13 @@ export default function App() {
         );
 
         unlisteners.push(
+          await ipc.onConfigUpdated((nextConfig) => {
+            if (!active) return;
+            setConfig(nextConfig);
+          }),
+        );
+
+        unlisteners.push(
           await ipc.onRequestCollapse(({ epoch }) => {
             clearCollapseFallbackTimer();
             pendingCollapseEpochRef.current = epoch;
@@ -447,7 +454,15 @@ export default function App() {
       setConfig(res.config);
       const added = res.rescan.added;
       const missingCount = res.rescan.missing_ids.length;
-      if (added > 0) {
+      if (res.rescan.warning) {
+        pushToast(
+          "warning",
+          added > 0
+            ? `Discovered ${added} ${added === 1 ? "shortcut" : "shortcuts"} (scan incomplete)`
+            : "System scan completed with warnings",
+          res.rescan.warning,
+        );
+      } else if (added > 0) {
         pushToast(
           "success",
           `Discovered ${added} new ${added === 1 ? "shortcut" : "shortcuts"}`,
@@ -673,7 +688,6 @@ export default function App() {
     itemsById,
     visibleIds: visibleShortcutIds,
     highlightedId: focusedItemId,
-    selectedCategory,
     searchQuery,
     modalOpen: addEditOpen || settingsOpen,
     contextMenuOpen: contextMenu !== null,

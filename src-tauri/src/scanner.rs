@@ -90,23 +90,107 @@ pub struct ScanOutput {
     pub discovered: Vec<DockItem>,
     pub steam_root_available: bool,
     pub unavailable_steam_roots: Vec<PathBuf>,
+    pub failed_scan_paths: Vec<PathBuf>,
+    pub steam_vdf_failed: bool,
+    pub steam_incomplete_roots: Vec<PathBuf>,
+}
+
+impl ScanOutput {
+    /// Returns `true` when any readable Start Menu or Steam directory/manifest failed during scan.
+    #[must_use]
+    pub fn has_incomplete_coverage(&self) -> bool {
+        !self.failed_scan_paths.is_empty()
+            || self.steam_vdf_failed
+            || !self.steam_incomplete_roots.is_empty()
+    }
+
+    /// Formats a concise warning summarizing incomplete scan coverage, if any.
+    #[must_use]
+    pub fn incomplete_warning(&self) -> Option<String> {
+        if !self.has_incomplete_coverage() {
+            return None;
+        }
+        let mut details = Vec::new();
+        if !self.failed_scan_paths.is_empty() {
+            let sample: Vec<String> = self
+                .failed_scan_paths
+                .iter()
+                .take(3)
+                .map(|p| p.display().to_string())
+                .collect();
+            let extra = self.failed_scan_paths.len().saturating_sub(sample.len());
+            if extra > 0 {
+                details.push(format!(
+                    "unreadable paths: {} (+{} more)",
+                    sample.join(", "),
+                    extra
+                ));
+            } else {
+                details.push(format!("unreadable paths: {}", sample.join(", ")));
+            }
+        }
+        if self.steam_vdf_failed {
+            details.push("failed to read Steam libraryfolders.vdf".to_owned());
+        }
+        if !self.steam_incomplete_roots.is_empty() {
+            details.push(format!(
+                "{} Steam library folder(s) had incomplete manifest coverage",
+                self.steam_incomplete_roots.len()
+            ));
+        }
+        Some(format!(
+            "System discovery was incomplete ({}).",
+            details.join("; ")
+        ))
+    }
 }
 
 /// Discovers live Windows Steam, System utility, and Start Menu shortcuts off-lock.
 pub async fn discover_live(shell: &WinShell) -> ScanOutput {
-    let env = ScanEnvironment::windows_live();
-    let host = WindowsScanHost;
-
-    let mut lnk_paths = Vec::new();
-    for dir in &env.start_menu_dirs {
-        if host.is_drive_available(dir) && dir.is_dir() {
-            collect_lnk_files(dir, 0, &mut lnk_paths);
+    let (env, lnk_paths, mut pre_failed_paths) = tokio::task::spawn_blocking(|| {
+        let env = ScanEnvironment::windows_live();
+        let host = WindowsScanHost;
+        let mut lnk_paths = Vec::new();
+        let mut failed_paths = Vec::new();
+        for dir in &env.start_menu_dirs {
+            collect_start_menu_dir_links(dir, &host, &mut lnk_paths, &mut failed_paths);
         }
-    }
+        (env, lnk_paths, failed_paths)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "Start Menu pre-scan task failed");
+        (
+            ScanEnvironment {
+                steam_root: None,
+                start_menu_dirs: Vec::new(),
+                system_utilities: Vec::new(),
+            },
+            Vec::new(),
+            vec![PathBuf::from("Start Menu discovery task")],
+        )
+    });
 
     let resolved_map = resolve_lnk_batch(shell, lnk_paths).await;
-    let resolver = MapShortcutResolver(&resolved_map);
-    discover_items(&env, &resolver, &host)
+    tokio::task::spawn_blocking(move || {
+        let host = WindowsScanHost;
+        let resolver = MapShortcutResolver(&resolved_map);
+        let mut output = discover_items(&env, &resolver, &host);
+        merge_unique_paths(&mut output.failed_scan_paths, &mut pre_failed_paths);
+        output
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "Discovery task failed");
+        ScanOutput {
+            discovered: Vec::new(),
+            steam_root_available: false,
+            unavailable_steam_roots: Vec::new(),
+            failed_scan_paths: vec![PathBuf::from("System discovery task")],
+            steam_vdf_failed: false,
+            steam_incomplete_roots: Vec::new(),
+        }
+    })
 }
 
 /// Runs a full live Windows scan using the dedicated COM STA `WinShell` worker,
@@ -160,11 +244,13 @@ pub fn discover_items(
     let mut discovered = Vec::new();
     let mut seen_steam_ids = HashSet::new();
     let mut seen_target_keys = HashSet::new();
+    let mut failed_scan_paths = Vec::new();
 
     // 1. Steam library & appmanifest discovery.
-    let (steam_root_available, unavailable_steam_roots, steam_items) =
-        discover_steam_games(env.steam_root.as_deref(), host);
-    for item in steam_items {
+    let steam_discovery = discover_steam_games(env.steam_root.as_deref(), host);
+    let mut steam_failed_paths = steam_discovery.failed_paths;
+    merge_unique_paths(&mut failed_scan_paths, &mut steam_failed_paths);
+    for item in steam_discovery.games {
         if let Some(app_id) = item.steam_app_id.as_deref() {
             let key = app_id.to_ascii_lowercase();
             if seen_steam_ids.insert(key) {
@@ -185,9 +271,7 @@ pub fn discover_items(
     // 3. Start Menu `.lnk` shortcuts (User + Common folders).
     let mut lnk_files = Vec::new();
     for dir in &env.start_menu_dirs {
-        if host.is_drive_available(dir) && dir.is_dir() {
-            collect_lnk_files(dir, 0, &mut lnk_files);
-        }
+        collect_start_menu_dir_links(dir, host, &mut lnk_files, &mut failed_scan_paths);
     }
     // Sort deterministically so User/Common collisions choose consistently.
     lnk_files.sort();
@@ -206,8 +290,11 @@ pub fn discover_items(
 
     ScanOutput {
         discovered,
-        steam_root_available,
-        unavailable_steam_roots,
+        steam_root_available: steam_discovery.root_available,
+        unavailable_steam_roots: steam_discovery.unavailable_roots,
+        failed_scan_paths,
+        steam_vdf_failed: steam_discovery.vdf_failed,
+        steam_incomplete_roots: steam_discovery.incomplete_roots,
     }
 }
 
@@ -296,7 +383,11 @@ pub fn merge_discovered_items(
     }
 
     let missing_ids = compute_missing_ids(config, scan, &discovered_steam_by_id, host);
-    RescanResult { added, missing_ids }
+    RescanResult {
+        added,
+        missing_ids,
+        warning: scan.incomplete_warning(),
+    }
 }
 
 fn compute_missing_ids(
@@ -318,18 +409,22 @@ fn compute_missing_ids(
                 if discovered_steam_by_id.contains_key(&id_key) {
                     continue;
                 }
-                if !scan.steam_root_available {
+                if !scan.steam_root_available || scan.steam_vdf_failed {
                     continue;
                 }
-                let drive_unknown = match item.icon_source_path.as_deref() {
+                let coverage_uncertain = match item.icon_source_path.as_deref() {
                     Some(bin) if !bin.trim().is_empty() => {
                         let bin_path = Path::new(bin);
                         !host.is_drive_available(bin_path)
                             || is_under_any_root(bin_path, &scan.unavailable_steam_roots)
+                            || is_under_any_root(bin_path, &scan.steam_incomplete_roots)
                     }
-                    _ => !scan.unavailable_steam_roots.is_empty(),
+                    _ => {
+                        !scan.unavailable_steam_roots.is_empty()
+                            || !scan.steam_incomplete_roots.is_empty()
+                    }
                 };
-                if !drive_unknown {
+                if !coverage_uncertain {
                     missing.push(item.id.clone());
                 }
             }
@@ -467,23 +562,86 @@ fn collect_core_windows_utilities() -> Vec<DockItem> {
     out
 }
 
-fn collect_lnk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+fn merge_unique_paths(dest: &mut Vec<PathBuf>, src: &mut Vec<PathBuf>) {
+    for path in src.drain(..) {
+        push_unique_path(dest, path);
+    }
+}
+
+fn collect_start_menu_dir_links(
+    dir: &Path,
+    host: &dyn ScanHost,
+    out: &mut Vec<PathBuf>,
+    failed_paths: &mut Vec<PathBuf>,
+) {
+    if !host.is_drive_available(dir) {
+        return;
+    }
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => collect_lnk_files(dir, 0, out, failed_paths),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), error = %err, "Failed to inspect Start Menu folder");
+            push_unique_path(failed_paths, dir.to_path_buf());
+        }
+    }
+}
+
+fn collect_lnk_files(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    failed_paths: &mut Vec<PathBuf>,
+) {
     if depth > MAX_SCAN_DEPTH {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), error = %err, "Failed to read Start Menu directory");
+            push_unique_path(failed_paths, dir.to_path_buf());
+            return;
+        }
     };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let Ok(ft) = entry.file_type() else {
-            continue;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "Failed to read Start Menu directory entry"
+                );
+                push_unique_path(failed_paths, dir.to_path_buf());
+                continue;
+            }
+        };
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to inspect Start Menu entry metadata"
+                );
+                push_unique_path(failed_paths, path);
+                continue;
+            }
         };
         if ft.is_symlink() {
             continue;
         }
-        let path = entry.path();
         if ft.is_dir() {
-            collect_lnk_files(&path, depth + 1, out);
+            collect_lnk_files(&path, depth + 1, out, failed_paths);
         } else if ft.is_file()
             && path
                 .extension()
@@ -681,24 +839,57 @@ fn contains_any_phrase(tokens: &[String], phrases: &[&[&str]]) -> bool {
     })
 }
 
-fn discover_steam_games(
-    steam_root: Option<&Path>,
-    host: &dyn ScanHost,
-) -> (bool, Vec<PathBuf>, Vec<DockItem>) {
+struct SteamDiscoveryResult {
+    root_available: bool,
+    unavailable_roots: Vec<PathBuf>,
+    incomplete_roots: Vec<PathBuf>,
+    failed_paths: Vec<PathBuf>,
+    vdf_failed: bool,
+    games: Vec<DockItem>,
+}
+
+fn discover_steam_games(steam_root: Option<&Path>, host: &dyn ScanHost) -> SteamDiscoveryResult {
     let Some(root) = steam_root else {
-        return (false, Vec::new(), Vec::new());
+        return SteamDiscoveryResult {
+            root_available: false,
+            unavailable_roots: Vec::new(),
+            incomplete_roots: Vec::new(),
+            failed_paths: Vec::new(),
+            vdf_failed: false,
+            games: Vec::new(),
+        };
     };
     if !host.is_drive_available(root) || !host.path_exists(root) {
-        return (false, vec![root.to_path_buf()], Vec::new());
+        return SteamDiscoveryResult {
+            root_available: false,
+            unavailable_roots: vec![root.to_path_buf()],
+            incomplete_roots: Vec::new(),
+            failed_paths: Vec::new(),
+            vdf_failed: false,
+            games: Vec::new(),
+        };
     }
 
     let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
+    let mut vdf_failed = false;
+    let mut failed_paths = Vec::new();
     let library_roots = match std::fs::read_to_string(&vdf_path) {
         Ok(content) => extract_steam_library_roots(root, &content),
-        Err(_) => vec![root.to_path_buf()],
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => vec![root.to_path_buf()],
+        Err(err) => {
+            tracing::warn!(
+                path = %vdf_path.display(),
+                error = %err,
+                "Failed to read Steam libraryfolders.vdf"
+            );
+            vdf_failed = true;
+            push_unique_path(&mut failed_paths, vdf_path);
+            vec![root.to_path_buf()]
+        }
     };
 
     let mut unavailable_roots = Vec::new();
+    let mut incomplete_roots = Vec::new();
     let mut games = Vec::new();
 
     for lib_root in library_roots {
@@ -707,30 +898,82 @@ fn discover_steam_games(
             continue;
         }
         let steamapps = lib_root.join("steamapps");
-        let Ok(entries) = std::fs::read_dir(&steamapps) else {
-            continue;
+        let entries = match std::fs::read_dir(&steamapps) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::warn!(
+                    path = %steamapps.display(),
+                    error = %err,
+                    "Failed to read Steam steamapps directory"
+                );
+                push_unique_path(&mut incomplete_roots, lib_root);
+                push_unique_path(&mut failed_paths, steamapps);
+                continue;
+            }
         };
 
-        let mut manifest_paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|name| {
-                            let lower = name.to_ascii_lowercase();
-                            lower.starts_with("appmanifest_") && lower.ends_with(".acf")
-                        })
-            })
-            .collect();
+        let mut lib_incomplete = false;
+        let mut manifest_paths = Vec::new();
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %steamapps.display(),
+                        error = %err,
+                        "Failed to read Steam steamapps directory entry"
+                    );
+                    lib_incomplete = true;
+                    push_unique_path(&mut failed_paths, steamapps.clone());
+                    continue;
+                }
+            };
+            let p = entry.path();
+            let is_manifest_name = p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("appmanifest_") && lower.ends_with(".acf")
+            });
+            if !is_manifest_name {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(ft) if ft.is_file() => manifest_paths.push(p),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %p.display(),
+                        error = %err,
+                        "Failed to inspect Steam manifest entry metadata"
+                    );
+                    lib_incomplete = true;
+                    push_unique_path(&mut failed_paths, p);
+                }
+            }
+        }
         manifest_paths.sort();
 
         for manifest_path in manifest_paths {
-            let Ok(acf_text) = std::fs::read_to_string(&manifest_path) else {
-                continue;
+            let acf_text = match std::fs::read_to_string(&manifest_path) {
+                Ok(text) => text,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %manifest_path.display(),
+                        error = %err,
+                        "Failed to read Steam appmanifest"
+                    );
+                    lib_incomplete = true;
+                    push_unique_path(&mut failed_paths, manifest_path);
+                    continue;
+                }
             };
             let Some(manifest) = parse_app_manifest(&acf_text) else {
+                tracing::warn!(
+                    path = %manifest_path.display(),
+                    "Failed to parse Steam appmanifest"
+                );
+                lib_incomplete = true;
+                push_unique_path(&mut failed_paths, manifest_path);
                 continue;
             };
             if is_steam_redistributable(&manifest.appid, &manifest.name) {
@@ -764,9 +1007,20 @@ fn discover_steam_games(
                 launch_count: 0,
             });
         }
+
+        if lib_incomplete {
+            push_unique_path(&mut incomplete_roots, lib_root);
+        }
     }
 
-    (true, unavailable_roots, games)
+    SteamDiscoveryResult {
+        root_available: true,
+        unavailable_roots,
+        incomplete_roots,
+        failed_paths,
+        vdf_failed,
+        games,
+    }
 }
 
 /// Parsed Steam `appmanifest_*.acf` fields.
@@ -1665,6 +1919,109 @@ mod tests {
         assert_eq!(rescan_after_edit.added, 0);
         assert_eq!(config.items.len(), 2);
         assert_eq!(config.items[0].name, "Work Browser (Edited)");
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_scan_records_failed_paths_retains_readable_items_and_prevents_false_missing(
+    ) -> AppResult<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("incomplete_coverage")?;
+        let steam_root = root.join("Steam");
+        let steamapps = steam_root.join("steamapps");
+        let celeste_dir = steamapps.join("common\\Celeste");
+        std::fs::create_dir_all(&celeste_dir)?;
+        std::fs::write(celeste_dir.join("Celeste.exe"), b"exe")?;
+
+        let start_menu = root.join("StartMenu\\Programs");
+        let apps_dir = root.join("Apps");
+        std::fs::create_dir_all(&start_menu)?;
+        std::fs::create_dir_all(&apps_dir)?;
+        let app_exe = apps_dir.join("tool.exe");
+        std::fs::write(&app_exe, b"tool")?;
+        let good_lnk = start_menu.join("Tool.lnk");
+        std::fs::write(&good_lnk, b"lnk")?;
+
+        // Readable Steam manifest + unreadable/locked Steam manifest.
+        std::fs::write(
+            steamapps.join("appmanifest_504230.acf"),
+            "\"AppState\" { \"appid\" \"504230\" \"name\" \"Celeste\" \"installdir\" \"Celeste\" }",
+        )?;
+        let locked_manifest = steamapps.join("appmanifest_730.acf");
+        std::fs::write(&locked_manifest, "placeholder")?;
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_manifest)?;
+
+        // Also include a non-directory path passed directly to collect_lnk_files to trigger read_dir failure.
+        let mut collected = Vec::new();
+        let mut failed_lnk_dirs = Vec::new();
+        collect_lnk_files(&good_lnk, 0, &mut collected, &mut failed_lnk_dirs);
+        assert!(collected.is_empty());
+        assert_eq!(failed_lnk_dirs, vec![good_lnk.clone()]);
+
+        let mut lnk_map = HashMap::new();
+        lnk_map.insert(
+            good_lnk,
+            ResolvedLnk {
+                target_path: app_exe.to_string_lossy().into_owned(),
+                arguments: String::new(),
+                working_dir: None,
+                description: "Tool".to_owned(),
+            },
+        );
+
+        let env = ScanEnvironment {
+            steam_root: Some(steam_root.clone()),
+            start_menu_dirs: vec![start_menu],
+            system_utilities: Vec::new(),
+        };
+        let host = FakeHost::all_available();
+        let resolver = FakeResolver { map: lnk_map };
+
+        let scan = discover_items(&env, &resolver, &host);
+        drop(lock_handle);
+
+        // Readable items from both Steam and Start Menu must still be retained.
+        assert!(scan.discovered.iter().any(|i| i.name == "Celeste"));
+        assert!(scan.discovered.iter().any(|i| i.name == "Tool"));
+        assert!(scan.has_incomplete_coverage());
+        assert!(scan.incomplete_warning().is_some());
+        assert!(scan.failed_scan_paths.contains(&locked_manifest));
+        assert!(scan.steam_incomplete_roots.contains(&steam_root));
+
+        // Previously installed CS2 inside the incomplete Steam root must NOT be flagged missing.
+        let mut config = DockConfig::default();
+        config.items.push(DockItem {
+            id: "existing-cs2".to_owned(),
+            name: "Counter-Strike 2".to_owned(),
+            path: "steam://rungameid/730".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: "Steam Game".to_owned(),
+            category: Category::Games,
+            custom_icon_path: None,
+            icon_source_path: Some(
+                steamapps
+                    .join("common\\Counter-Strike Global Offensive\\cs2.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::Steam,
+            steam_app_id: Some("730".to_owned()),
+            launch_count: 10,
+        });
+
+        let rescan = merge_discovered_items(&mut config, &scan, &host);
+        assert!(rescan.warning.is_some());
+        assert!(rescan.missing_ids.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

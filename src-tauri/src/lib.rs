@@ -18,8 +18,8 @@ use crate::config::{AppPaths, ConfigManager};
 use crate::models::DockEdge;
 use crate::win_shell::WinShell;
 use crate::window_manager::{
-    WindowCoordinator, EVENT_FILE_DROP, EVENT_FILE_DROP_HOVER, EVENT_FILE_DROP_LEAVE,
-    EVENT_HOTKEY_WARNING,
+    WindowCoordinator, EVENT_CONFIG_UPDATED, EVENT_FILE_DROP, EVENT_FILE_DROP_HOVER,
+    EVENT_FILE_DROP_LEAVE, EVENT_HOTKEY_WARNING,
 };
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -92,6 +92,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let coord_ref = app.state::<WindowCoordinator>();
             let cfg_ref = app.state::<ConfigManager>();
             coord_ref.apply_startup_collapsed(app.handle(), &cfg_ref)?;
+
+            if load_report.created_default {
+                spawn_first_run_discovery(app.handle().clone());
+            }
 
             tracing::info!(
                 portable = paths.is_portable,
@@ -281,4 +285,38 @@ fn register_initial_hotkey(app: &AppHandle) {
             let _ = app.emit(EVENT_HOTKEY_WARNING, Some(warning));
         }
     }
+}
+
+fn spawn_first_run_discovery(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let coord = app.state::<WindowCoordinator>();
+        let Some(_rescan_guard) = coord.try_begin_rescan() else {
+            return;
+        };
+
+        let shell = app.state::<WinShell>();
+        let scan = crate::scanner::discover_live(&shell).await;
+        let host = crate::scanner::WindowsScanHost;
+        let cfg_mgr = app.state::<ConfigManager>();
+
+        match cfg_mgr.update_and_save(|cfg| {
+            let rescan = crate::scanner::merge_discovered_items(cfg, &scan, &host);
+            Ok((rescan, cfg.clone()))
+        }) {
+            Ok((rescan, updated_cfg)) => {
+                tracing::info!(
+                    added = rescan.added,
+                    incomplete = scan.has_incomplete_coverage(),
+                    "Completed non-blocking first-run shortcut discovery"
+                );
+                let _ = app.emit(EVENT_CONFIG_UPDATED, &updated_cfg);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to persist non-blocking first-run shortcut discovery results"
+                );
+            }
+        }
+    });
 }

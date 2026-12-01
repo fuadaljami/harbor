@@ -32,6 +32,7 @@ import type {
 } from "../types/dock";
 
 export const EVENT_LAYOUT_CHANGED = "harbor://layout-changed";
+export const EVENT_CONFIG_UPDATED = "harbor://config-updated";
 export const EVENT_REQUEST_COLLAPSE = "harbor://request-collapse";
 export const EVENT_HOTKEY_WARNING = "harbor://hotkey-warning";
 export const EVENT_FILE_DROP_HOVER = "harbor://file-drop-hover";
@@ -150,6 +151,10 @@ const tauriIpc: HarborIpc = {
     invoke<DropPinResult>("pin_dropped_files", { paths, category }),
   onLayoutChanged: (handler) =>
     listen<WindowLayoutState>(EVENT_LAYOUT_CHANGED, (event) =>
+      handler(event.payload),
+    ),
+  onConfigUpdated: (handler) =>
+    listen<DockConfig>(EVENT_CONFIG_UPDATED, (event) =>
       handler(event.payload),
     ),
   onRequestCollapse: (handler) =>
@@ -286,6 +291,10 @@ export const ipc: HarborIpc = {
     shouldUseBrowserMock()
       ? (await getMock()).onLayoutChanged(handler)
       : tauriIpc.onLayoutChanged(handler),
+  onConfigUpdated: async (handler) =>
+    shouldUseBrowserMock()
+      ? (await getMock()).onConfigUpdated(handler)
+      : tauriIpc.onConfigUpdated(handler),
   onRequestCollapse: async (handler) =>
     shouldUseBrowserMock()
       ? (await getMock()).onRequestCollapse(handler)

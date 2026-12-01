@@ -2,7 +2,6 @@ import { useEffect, useRef, type RefObject } from "react";
 import type { DockItem } from "../types/dock";
 import {
   categoryForShortcutDigit,
-  cycleCategory,
   resolveHighlightAfterListChange,
   stepHighlightedId,
   type RailCategory,
@@ -14,7 +13,6 @@ interface UseKeyboardNavOptions {
   itemsById: ReadonlyMap<string, DockItem>;
   visibleIds: readonly string[];
   highlightedId: string | null;
-  selectedCategory: RailCategory;
   searchQuery: string;
   modalOpen: boolean;
   contextMenuOpen: boolean;
@@ -90,7 +88,6 @@ export function useKeyboardNav({
   itemsById,
   visibleIds,
   highlightedId,
-  selectedCategory,
   searchQuery,
   modalOpen,
   contextMenuOpen,
@@ -216,14 +213,6 @@ export function useKeyboardNav({
         }
       }
 
-      if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        e.preventDefault();
-        onSelectCategory(
-          cycleCategory(selectedCategory, e.shiftKey ? "prev" : "next"),
-        );
-        return;
-      }
-
       if (
         (e.key === "ArrowDown" || e.key === "ArrowUp") &&
         !e.altKey &&
@@ -287,7 +276,6 @@ export function useKeyboardNav({
     itemsById,
     visibleIds,
     highlightedId,
-    selectedCategory,
     searchQuery,
     modalOpen,
     contextMenuOpen,

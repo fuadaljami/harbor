@@ -73,6 +73,7 @@ export interface InitialStatePayload {
 export interface RescanResult {
   added: number;
   missing_ids: string[];
+  warning?: string | null;
 }
 
 export interface RescanPayload {
@@ -172,6 +173,7 @@ export interface HarborIpc {
   onLayoutChanged(
     handler: (layout: WindowLayoutState) => void,
   ): Promise<() => void>;
+  onConfigUpdated(handler: (config: DockConfig) => void): Promise<() => void>;
   onRequestCollapse(
     handler: (payload: CollapseRequestPayload) => void,
   ): Promise<() => void>;
