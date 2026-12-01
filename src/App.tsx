@@ -95,7 +95,9 @@ export default function App() {
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const pendingCollapseEpochRef = useRef<number | null>(null);
   const collapseFallbackTimerRef = useRef<number | null>(null);
+  const expandRafRef = useRef<number | null>(null);
   const selectedCategoryRef = useRef<RailCategory>("All");
+  const categorySeqRef = useRef<number>(0);
   const toastSeqRef = useRef<number>(0);
 
   const pushToast = useCallback(
@@ -134,6 +136,13 @@ export default function App() {
     }
   }, []);
 
+  const clearExpandRaf = useCallback(() => {
+    if (expandRafRef.current !== null) {
+      cancelAnimationFrame(expandRafRef.current);
+      expandRafRef.current = null;
+    }
+  }, []);
+
   const applyLayoutState = useCallback(
     (nextLayout: WindowLayoutState) => {
       const prev = layoutRef.current;
@@ -144,10 +153,12 @@ export default function App() {
       if (nextLayout.expanded) {
         pendingCollapseEpochRef.current = null;
         clearCollapseFallbackTimer();
+        clearExpandRaf();
         setIsClosing(false);
         if (becameExpanded || !prev) {
           setPanelVisible(false);
-          requestAnimationFrame(() => {
+          expandRafRef.current = requestAnimationFrame(() => {
+            expandRafRef.current = null;
             setPanelVisible(true);
           });
         } else {
@@ -156,12 +167,14 @@ export default function App() {
       } else {
         pendingCollapseEpochRef.current = null;
         clearCollapseFallbackTimer();
+        clearExpandRaf();
         setIsClosing(false);
         setPanelVisible(false);
         setContextMenu(null);
+        setHotkeyRecording(false);
       }
     },
-    [clearCollapseFallbackTimer],
+    [clearCollapseFallbackTimer, clearExpandRaf],
   );
 
   const commitCollapseOnce = useCallback(
@@ -174,6 +187,10 @@ export default function App() {
       try {
         await ipc.commitCollapseWindow(epoch);
       } catch (err) {
+        if (layoutRef.current?.expanded) {
+          setIsClosing(false);
+          setPanelVisible(true);
+        }
         handleUnknownError(err);
       }
     },
@@ -248,100 +265,159 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let initCompleted = false;
+    let receivedConfigEvent = false;
+    let receivedLayoutEvent = false;
+    let receivedHotkeyWarningEvent = false;
     const unlisteners: Array<() => void> = [];
+
+    const registerListener = async (
+      promise: Promise<() => void>,
+    ): Promise<boolean> => {
+      const unlisten = await promise;
+      if (!active) {
+        unlisten();
+        return false;
+      }
+      unlisteners.push(unlisten);
+      return true;
+    };
 
     const init = async () => {
       setIsRetryingInit(true);
       try {
+        if (
+          !(await registerListener(
+            ipc.onLayoutChanged((nextLayout) => {
+              if (!active) return;
+              receivedLayoutEvent = true;
+              applyLayoutState(nextLayout);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await registerListener(
+            ipc.onConfigUpdated((nextConfig) => {
+              if (!active) return;
+              receivedConfigEvent = true;
+              setConfig(nextConfig);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await registerListener(
+            ipc.onRequestCollapse(({ epoch }) => {
+              if (!active) return;
+              clearCollapseFallbackTimer();
+              pendingCollapseEpochRef.current = epoch;
+              setContextMenu(null);
+              setIsClosing(true);
+              setPanelVisible(false);
+              collapseFallbackTimerRef.current = window.setTimeout(() => {
+                if (!active) return;
+                void commitCollapseOnce(epoch);
+              }, 165);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await registerListener(
+            ipc.onHotkeyWarning((warning) => {
+              if (!active) return;
+              receivedHotkeyWarningEvent = true;
+              setHotkeyWarning(warning);
+              if (warning) {
+                pushToast("warning", "Global Hotkey Unavailable", warning);
+              }
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await registerListener(
+            ipc.onFileDropHover(() => {
+              if (!active) return;
+              setIsDropHover(true);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await registerListener(
+            ipc.onFileDropLeave(() => {
+              if (!active) return;
+              setIsDropHover(false);
+            }),
+          ))
+        ) {
+          return;
+        }
+
+        if (
+          !(await registerListener(
+            ipc.onFileDrop(async (paths) => {
+              if (!active) return;
+              setIsDropHover(false);
+              if (paths.length === 0) return;
+              const targetCat: Category =
+                selectedCategoryRef.current === "All"
+                  ? "Apps"
+                  : selectedCategoryRef.current;
+              try {
+                const res = await ipc.pinDroppedFiles(paths, targetCat);
+                if (!active) return;
+                setConfig(res.config);
+                if (res.added > 0) {
+                  pushToast(
+                    "success",
+                    `Pinned ${res.added} ${res.added === 1 ? "shortcut" : "shortcuts"} to ${targetCat}`,
+                  );
+                } else if (res.skipped > 0) {
+                  pushToast(
+                    "info",
+                    "No new shortcuts added",
+                    "Dropped items were already pinned or invalid.",
+                  );
+                }
+              } catch (err) {
+                if (!active) return;
+                handleUnknownError(err);
+              }
+            }),
+          ))
+        ) {
+          return;
+        }
+
         const initial = await ipc.getInitialState();
         if (!active) return;
 
-        setConfig(initial.config);
-        applyLayoutState(initial.layout);
-        setMonitors(initial.monitors);
-        setHotkeyWarning(initial.hotkey_warning);
-        setIsPortable(initial.is_portable);
-
-        if (initial.hotkey_warning) {
-          pushToast("warning", "Global Hotkey Collision", initial.hotkey_warning);
+        if (!receivedConfigEvent) {
+          setConfig(initial.config);
         }
-
-        unlisteners.push(
-          await ipc.onLayoutChanged((nextLayout) => {
-            if (!active) return;
-            applyLayoutState(nextLayout);
-          }),
-        );
-
-        unlisteners.push(
-          await ipc.onConfigUpdated((nextConfig) => {
-            if (!active) return;
-            setConfig(nextConfig);
-          }),
-        );
-
-        unlisteners.push(
-          await ipc.onRequestCollapse(({ epoch }) => {
-            clearCollapseFallbackTimer();
-            pendingCollapseEpochRef.current = epoch;
-            setContextMenu(null);
-            setIsClosing(true);
-            setPanelVisible(false);
-            collapseFallbackTimerRef.current = window.setTimeout(() => {
-              void commitCollapseOnce(epoch);
-            }, 165);
-          }),
-        );
-
-        unlisteners.push(
-          await ipc.onHotkeyWarning((warning) => {
-            setHotkeyWarning(warning);
-            if (warning) {
-              pushToast("warning", "Global Hotkey Unavailable", warning);
-            }
-          }),
-        );
-
-        unlisteners.push(
-          await ipc.onFileDropHover(() => {
-            setIsDropHover(true);
-          }),
-        );
-
-        unlisteners.push(
-          await ipc.onFileDropLeave(() => {
-            setIsDropHover(false);
-          }),
-        );
-
-        unlisteners.push(
-          await ipc.onFileDrop(async (paths) => {
-            setIsDropHover(false);
-            if (paths.length === 0) return;
-            const targetCat: Category =
-              selectedCategoryRef.current === "All"
-                ? "Apps"
-                : selectedCategoryRef.current;
-            try {
-              const res = await ipc.pinDroppedFiles(paths, targetCat);
-              setConfig(res.config);
-              if (res.added > 0) {
-                pushToast(
-                  "success",
-                  `Pinned ${res.added} ${res.added === 1 ? "shortcut" : "shortcuts"} to ${targetCat}`,
-                );
-              } else if (res.skipped > 0) {
-                pushToast(
-                  "info",
-                  "No new shortcuts added",
-                  "Dropped items were already pinned or invalid.",
-                );
-              }
-            } catch (err) {
-              handleUnknownError(err);
-            }
-          }),
-        );
+        if (!receivedLayoutEvent) {
+          applyLayoutState(initial.layout);
+        }
+        setMonitors(initial.monitors);
+        if (!receivedHotkeyWarningEvent) {
+          setHotkeyWarning(initial.hotkey_warning);
+          if (initial.hotkey_warning) {
+            pushToast("warning", "Global Hotkey Collision", initial.hotkey_warning);
+          }
+        }
+        setIsPortable(initial.is_portable);
 
         initCompleted = true;
         setInitError(null);
@@ -351,6 +427,7 @@ export default function App() {
         setIsRetryingInit(false);
         if (!initCompleted) {
           setInitError(parseAppError(err).message);
+          void ipc.expandDock().catch(() => {});
         } else {
           handleUnknownError(err);
         }
@@ -361,6 +438,7 @@ export default function App() {
     return () => {
       active = false;
       clearCollapseFallbackTimer();
+      clearExpandRaf();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -369,6 +447,7 @@ export default function App() {
     initAttempt,
     applyLayoutState,
     clearCollapseFallbackTimer,
+    clearExpandRaf,
     commitCollapseOnce,
     handleUnknownError,
     pushToast,
@@ -413,15 +492,25 @@ export default function App() {
 
   const handleSelectCategory = useCallback(
     async (category: RailCategory) => {
+      categorySeqRef.current += 1;
+      const reqSeq = categorySeqRef.current;
+      const prevCategory = selectedCategoryRef.current;
       setFocusedItemId(null);
       setConfig((prev) =>
         prev ? { ...prev, selected_category: category } : prev,
       );
       try {
         const next = await ipc.setSelectedCategory(category);
-        setConfig(next);
+        if (categorySeqRef.current === reqSeq) {
+          setConfig(next);
+        }
       } catch (err) {
-        handleUnknownError(err);
+        if (categorySeqRef.current === reqSeq) {
+          setConfig((prev) =>
+            prev ? { ...prev, selected_category: prevCategory } : prev,
+          );
+          handleUnknownError(err);
+        }
       }
     },
     [handleUnknownError],
@@ -701,9 +790,23 @@ export default function App() {
     setFocusedItemId(null);
   }, []);
 
+  const handleCloseContextMenu = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const handleCloseAddEdit = useCallback(() => {
+    setAddEditOpen(false);
+    setEditingItem(null);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, []);
+
   useKeyboardNav({
     expanded: Boolean(layout?.expanded),
     isClosing,
+    selectedCategory,
     itemsById,
     visibleIds: visibleShortcutIds,
     highlightedId: focusedItemId,
@@ -717,7 +820,7 @@ export default function App() {
     onSelectCategory: (cat) => void handleSelectCategory(cat),
     onClearSearch: handleClearSearch,
     onCollapseDock: () => void handleRequestCollapse(),
-    onCloseContextMenu: () => setContextMenu(null),
+    onCloseContextMenu: handleCloseContextMenu,
     onCloseModal: handleCloseActiveModal,
     onLaunchItem: (item, runAsAdmin) => void handleLaunch(item, runAsAdmin),
   });
@@ -862,6 +965,7 @@ export default function App() {
         >
           <div
             ref={dockShellRef}
+            data-dock-main-panel=""
             className={`relative w-[380px] h-full flex ${isRight ? "flex-row-reverse" : "flex-row"} bg-[#1E1F22] border border-[#1F2023] rounded-[12px] overflow-hidden`}
           >
             <CategoryRail
@@ -875,7 +979,10 @@ export default function App() {
               }}
             />
 
-            <div className="flex-1 h-full bg-[#2B2D31] flex flex-col min-w-0 relative">
+            <div
+              data-dock-main-panel=""
+              className="flex-1 h-full bg-[#2B2D31] flex flex-col min-w-0 relative"
+            >
               <DockHeader
                 selectedCategory={selectedCategory}
                 itemCount={counts[selectedCategory]}
@@ -939,23 +1046,21 @@ export default function App() {
               defaultCategory={
                 selectedCategory === "All" ? "Apps" : selectedCategory
               }
-              onClose={() => {
-                setAddEditOpen(false);
-                setEditingItem(null);
-              }}
+              onClose={handleCloseAddEdit}
               onSaveNew={handleSaveNewItem}
               onSaveEdit={handleSaveEditItem}
             />
 
             <SettingsModal
               isOpen={settingsOpen}
+              dockExpanded={layout.expanded && !isClosing}
               config={config}
               monitors={monitors}
               hotkeyWarning={hotkeyWarning}
               isPortable={isPortable}
               isRescanning={isRescanning}
               missingIds={missingIds}
-              onClose={() => setSettingsOpen(false)}
+              onClose={handleCloseSettings}
               onRecordingChange={setHotkeyRecording}
               onSaveSettings={handleSaveSettings}
               onRescan={handleRescan}
@@ -973,7 +1078,7 @@ export default function App() {
             y={contextMenu.y}
             canMoveUp={contextSubgroup.canMoveUp}
             canMoveDown={contextSubgroup.canMoveDown}
-            onClose={() => setContextMenu(null)}
+            onClose={handleCloseContextMenu}
             onLaunch={(item, admin) => void handleLaunch(item, admin)}
             onTogglePin={(item) => void handleToggleItemPin(item)}
             onEdit={(item) => {

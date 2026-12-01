@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderOpen, Shield, X } from "lucide-react";
 import { ipc, parseAppError } from "../lib/ipc";
+import { isNonFileUri } from "../lib/uri";
 import type {
   Category,
   DockItem,
@@ -44,17 +45,21 @@ export function AddEditModal({
   const [submitting, setSubmitting] = useState(false);
 
   const isSteam = editingItem?.source === "Steam";
+  const targetIsUri =
+    isSteam || isNonFileUri(isSteam ? (editingItem?.path ?? "") : path);
 
   useEffect(() => {
     if (!isOpen) return;
     if (editingItem) {
+      const itemIsUri =
+        editingItem.source === "Steam" || isNonFileUri(editingItem.path);
       setName(editingItem.name);
       setPath(editingItem.path);
       setArgumentsText(editingItem.arguments);
       setDescription(editingItem.description);
       setCategory(editingItem.category);
       setCustomIconPath(editingItem.custom_icon_path ?? "");
-      setRunAsAdmin(editingItem.run_as_admin);
+      setRunAsAdmin(itemIsUri ? false : editingItem.run_as_admin);
       setPinned(editingItem.pinned);
     } else {
       setName("");
@@ -91,6 +96,9 @@ export function AddEditModal({
       const selected = await ipc.pickExecutableFile();
       if (selected) {
         setPath(selected);
+        if (isNonFileUri(selected)) {
+          setRunAsAdmin(false);
+        }
         if (!name.trim()) {
           setName(stemFromPath(selected));
         }
@@ -137,7 +145,7 @@ export function AddEditModal({
           description: description.trim(),
           category,
           custom_icon_path: customIconPath.trim() || null,
-          run_as_admin: runAsAdmin,
+          run_as_admin: targetIsUri ? false : runAsAdmin,
           pinned,
         });
       } else {
@@ -148,7 +156,7 @@ export function AddEditModal({
           description: description.trim(),
           category,
           custom_icon_path: customIconPath.trim() || null,
-          run_as_admin: runAsAdmin,
+          run_as_admin: targetIsUri ? false : runAsAdmin,
           pinned,
         });
       }
@@ -250,7 +258,13 @@ export function AddEditModal({
                 type="text"
                 value={path}
                 readOnly={isSteam}
-                onChange={(e) => setPath(e.target.value)}
+                onChange={(e) => {
+                  const nextPath = e.target.value;
+                  setPath(nextPath);
+                  if (isNonFileUri(nextPath)) {
+                    setRunAsAdmin(false);
+                  }
+                }}
                 placeholder="C:\Program Files\App\app.exe"
                 className={`flex-1 min-w-0 px-2.5 py-2 rounded-md bg-harbor-rail border border-white/[0.06] text-[12.5px] focus:outline-none ${
                   isSteam
@@ -343,12 +357,26 @@ export function AddEditModal({
           </div>
 
           <div className="flex items-center justify-between pt-1">
-            <label className="flex items-center gap-2 cursor-pointer text-harbor-textSecondary">
+            <label
+              title={
+                targetIsUri
+                  ? "Administrator elevation is not supported for URI shortcuts"
+                  : undefined
+              }
+              className={`flex items-center gap-2 ${
+                targetIsUri
+                  ? "opacity-50 cursor-not-allowed text-harbor-textMuted"
+                  : "cursor-pointer text-harbor-textSecondary"
+              }`}
+            >
               <input
                 type="checkbox"
-                checked={runAsAdmin}
-                onChange={(e) => setRunAsAdmin(e.target.checked)}
-                className="rounded border-white/20 bg-harbor-rail text-harbor-blurple focus:ring-harbor-blurple"
+                checked={targetIsUri ? false : runAsAdmin}
+                disabled={targetIsUri}
+                onChange={(e) => {
+                  if (!targetIsUri) setRunAsAdmin(e.target.checked);
+                }}
+                className="rounded border-white/20 bg-harbor-rail text-harbor-blurple focus:ring-harbor-blurple disabled:cursor-not-allowed"
               />
               <Shield
                 className="w-3.5 h-3.5 text-harbor-warning"

@@ -63,10 +63,10 @@ export function EdgeHandle({
       onCollapse();
       return;
     }
+    void finishDrag(true, e.clientY);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    void finishDrag(true, e.clientY);
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {

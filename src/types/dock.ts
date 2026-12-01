@@ -170,6 +170,7 @@ export interface HarborIpc {
   resetToDefaults(): Promise<DockConfig>;
   dismissMissingItems(ids: string[]): Promise<DockConfig>;
   updateSettings(settings: SettingsUpdate): Promise<UpdateSettingsResult>;
+  setHotkeySuspended(suspended: boolean): Promise<void>;
   pickExecutableFile(): Promise<string | null>;
   pickIconFile(): Promise<string | null>;
   pinDroppedFiles(paths: string[], category: Category): Promise<DropPinResult>;

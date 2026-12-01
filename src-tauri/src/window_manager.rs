@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::config::ConfigManager;
 use crate::error::{AppError, AppResult};
@@ -141,17 +142,29 @@ impl Drop for RescanGuard {
     }
 }
 
+struct LayoutApplyGuard {
+    depth: Arc<AtomicUsize>,
+}
+
+impl Drop for LayoutApplyGuard {
+    fn drop(&mut self) {
+        self.depth.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Coordinates native window sizing, multi-monitor clamping, epoch-safe collapse, and handle drag.
 pub struct WindowCoordinator {
     inner: Mutex<WindowRuntimeState>,
     main_thread_id: OnceLock<ThreadId>,
     epoch: AtomicU64,
     dock_pinned: AtomicBool,
-    is_applying_layout: AtomicBool,
+    applying_layout_depth: Arc<AtomicUsize>,
     dialog_open_count: Arc<AtomicUsize>,
     rescan_in_progress: Arc<AtomicBool>,
     hotkey_warning: Mutex<Option<String>>,
     registered_hotkey: Mutex<Option<String>>,
+    hotkey_suspended: AtomicBool,
+    settings_lock: Mutex<()>,
     tray_edge_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
 }
 
@@ -173,13 +186,81 @@ impl WindowCoordinator {
             main_thread_id: OnceLock::new(),
             epoch: AtomicU64::new(0),
             dock_pinned: AtomicBool::new(false),
-            is_applying_layout: AtomicBool::new(false),
+            applying_layout_depth: Arc::new(AtomicUsize::new(0)),
             dialog_open_count: Arc::new(AtomicUsize::new(0)),
             rescan_in_progress: Arc::new(AtomicBool::new(false)),
             hotkey_warning: Mutex::new(None),
             registered_hotkey: Mutex::new(None),
+            hotkey_suspended: AtomicBool::new(false),
+            settings_lock: Mutex::new(()),
             tray_edge_item: Mutex::new(None),
         }
+    }
+
+    fn begin_layout_apply(&self) -> LayoutApplyGuard {
+        self.applying_layout_depth.fetch_add(1, Ordering::AcqRel);
+        LayoutApplyGuard {
+            depth: Arc::clone(&self.applying_layout_depth),
+        }
+    }
+
+    #[must_use]
+    fn is_applying_layout(&self) -> bool {
+        self.applying_layout_depth.load(Ordering::Acquire) > 0
+    }
+
+    pub fn lock_settings(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.settings_lock.lock()
+    }
+
+    #[must_use]
+    pub fn is_hotkey_suspended(&self) -> bool {
+        self.hotkey_suspended.load(Ordering::Acquire)
+    }
+
+    pub fn set_hotkey_suspended(&self, suspended: bool) {
+        self.hotkey_suspended.store(suspended, Ordering::Release);
+    }
+
+    fn unsuspend_hotkey_locked(&self, app: &AppHandle) {
+        if !self.is_hotkey_suspended() {
+            return;
+        }
+        self.set_hotkey_suspended(false);
+        if let Some(hotkey) = self.registered_hotkey() {
+            if let Err(err) = app.global_shortcut().register(hotkey.as_str()) {
+                let warning = format!(
+                    "Global hotkey '{hotkey}' could not be restored ({err}). You can rebind it in Settings."
+                );
+                tracing::warn!(
+                    hotkey = %hotkey,
+                    error = %err,
+                    "Failed to restore suspended global hotkey on collapse"
+                );
+                self.set_hotkey_state(None, Some(warning.clone()));
+                let _ = app.emit(EVENT_HOTKEY_WARNING, Some(warning));
+            }
+        }
+    }
+
+    fn ensure_hotkey_unsuspended_on_collapse(&self, app: &AppHandle) {
+        if !self.is_hotkey_suspended() {
+            return;
+        }
+        if let Some(_settings_guard) = self.settings_lock.try_lock() {
+            self.unsuspend_hotkey_locked(app);
+            return;
+        }
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(coord) = app_clone.try_state::<WindowCoordinator>() else {
+                return;
+            };
+            let _settings_guard = coord.lock_settings();
+            if !coord.is_expanded_or_collapsing() {
+                coord.unsuspend_hotkey_locked(&app_clone);
+            }
+        });
     }
 
     fn run_on_window_thread<R, F>(&self, app: &AppHandle, task: F) -> AppResult<R>
@@ -306,20 +387,23 @@ impl WindowCoordinator {
         let (work_area, scale) = resolve_active_work_area(&window, cfg.monitor_name.as_deref())?;
         let computed = compute_dock_layout(work_area, scale, cfg.edge, cfg.top_position);
 
-        window.set_always_on_top(cfg.always_on_top)?;
-        self.apply_physical_bounds(&window, computed.collapsed_rect_phys)?;
+        {
+            let _layout_guard = self.begin_layout_apply();
+            window.set_always_on_top(cfg.always_on_top)?;
+            self.apply_physical_bounds(&window, computed.collapsed_rect_phys)?;
+        }
 
-        let outer = window.outer_size()?;
-        let pos = window.outer_position()?;
-        tracing::info!(
-            x = pos.x,
-            y = pos.y,
-            width = outer.width,
-            height = outer.height,
-            scale_factor = scale,
-            edge = ?cfg.edge,
-            "Startup collapsed window outer_size"
-        );
+        if let (Ok(outer), Ok(pos)) = (window.outer_size(), window.outer_position()) {
+            tracing::info!(
+                x = pos.x,
+                y = pos.y,
+                width = outer.width,
+                height = outer.height,
+                scale_factor = scale,
+                edge = ?cfg.edge,
+                "Startup collapsed window outer_size"
+            );
+        }
 
         window.show()?;
         Ok(())
@@ -359,12 +443,13 @@ impl WindowCoordinator {
             (prev, next_epoch)
         };
 
-        self.is_applying_layout.store(true, Ordering::Release);
-        let top_res = window.set_always_on_top(cfg.always_on_top);
-        self.is_applying_layout.store(false, Ordering::Release);
-        let apply_res = top_res
-            .map_err(AppError::from)
-            .and_then(|()| self.apply_physical_bounds(&window, computed.expanded_rect_phys));
+        let apply_res = {
+            let _layout_guard = self.begin_layout_apply();
+            window
+                .set_always_on_top(cfg.always_on_top)
+                .map_err(AppError::from)
+                .and_then(|()| self.apply_physical_bounds(&window, computed.expanded_rect_phys))
+        };
 
         if let Err(err) = apply_res {
             let restored_phase = if prev_phase == WindowPhase::Expanded {
@@ -506,63 +591,71 @@ impl WindowCoordinator {
         }
 
         let cfg = config_mgr.snapshot();
-        let emit_failure_reset = |fallback_layout: Option<WindowLayoutState>| {
-            let layout = fallback_layout.unwrap_or(WindowLayoutState {
-                expanded: true,
-                edge: cfg.edge,
-                dock_height: MAX_DOCK_HEIGHT_LOGICAL,
-                handle_offset_y: 0.0,
-                top_position: cfg.top_position,
-                pinned: self.is_pinned(),
-            });
-            let _ = app.emit(EVENT_LAYOUT_CHANGED, &layout);
-        };
+        let recover_to_expanded =
+            |maybe_window: Option<&WebviewWindow>, maybe_layout: Option<WindowLayoutState>| {
+                let recovery_epoch = {
+                    let mut state = self.inner.lock();
+                    let next_epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                    state.phase = WindowPhase::Expanded;
+                    state.last_expand_instant = Some(Instant::now());
+                    next_epoch
+                };
+                if let Some(win) = maybe_window {
+                    self.verify_foreground_focus(app, win, recovery_epoch);
+                }
+                if let Some(layout) = maybe_layout {
+                    let _ = app.emit(EVENT_LAYOUT_CHANGED, &layout);
+                }
+            };
 
         let window = match main_window(app) {
             Ok(w) => w,
             Err(err) => {
-                emit_failure_reset(None);
+                recover_to_expanded(None, None);
                 return Err(err);
             }
         };
         let (work_area, scale) = match resolve_active_work_area(&window, cfg.monitor_name.as_deref()) {
             Ok(wa) => wa,
             Err(err) => {
-                emit_failure_reset(None);
+                recover_to_expanded(Some(&window), None);
                 return Err(err);
             }
         };
         let computed = compute_dock_layout(work_area, scale, cfg.edge, cfg.top_position);
 
         if let Err(err) = self.apply_physical_bounds(&window, computed.collapsed_rect_phys) {
-            // Leave `state.phase == WindowPhase::Collapsing` and `expected_epoch` intact so the
-            // current epoch stays retryable, while restoring expanded native bounds and notifying
-            // the frontend to clear its collapse-in-progress state.
+            // Restore expanded native bounds, advance epoch, return phase to Expanded, and
+            // restart the foreground watcher so collapse remains retryable.
             let _ = self.apply_physical_bounds(&window, computed.expanded_rect_phys);
-            emit_failure_reset(Some(WindowLayoutState {
-                expanded: true,
-                edge: cfg.edge,
-                dock_height: computed.dock_height_logical,
-                handle_offset_y: computed.handle_offset_y_logical,
-                top_position: computed.clamped_top_logical,
-                pinned: self.is_pinned(),
-            }));
+            recover_to_expanded(
+                Some(&window),
+                Some(WindowLayoutState {
+                    expanded: true,
+                    edge: cfg.edge,
+                    dock_height: computed.dock_height_logical,
+                    handle_offset_y: computed.handle_offset_y_logical,
+                    top_position: computed.clamped_top_logical,
+                    pinned: self.is_pinned(),
+                }),
+            );
             return Err(err);
         }
 
         self.inner.lock().phase = WindowPhase::Collapsed;
+        self.ensure_hotkey_unsuspended_on_collapse(app);
 
-        let outer = window.outer_size()?;
-        let pos = window.outer_position()?;
-        tracing::info!(
-            x = pos.x,
-            y = pos.y,
-            width = outer.width,
-            height = outer.height,
-            edge = ?cfg.edge,
-            epoch = expected_epoch,
-            "Committed collapsed window outer_size"
-        );
+        if let (Ok(outer), Ok(pos)) = (window.outer_size(), window.outer_position()) {
+            tracing::info!(
+                x = pos.x,
+                y = pos.y,
+                width = outer.width,
+                height = outer.height,
+                edge = ?cfg.edge,
+                epoch = expected_epoch,
+                "Committed collapsed window outer_size"
+            );
+        }
 
         let layout = WindowLayoutState {
             expanded: false,
@@ -576,18 +669,24 @@ impl WindowCoordinator {
         Ok(true)
     }
 
-    /// Toggles between collapsed and expanded states.
+    /// Toggles between collapsed and expanded states atomically on the window-owning thread.
     pub fn toggle_dock(
         &self,
         app: &AppHandle,
-        config_mgr: &ConfigManager,
+        _config_mgr: &ConfigManager,
     ) -> AppResult<WindowLayoutState> {
-        let phase = self.inner.lock().phase;
-        match phase {
-            WindowPhase::Collapsed => self.expand_dock(app, config_mgr),
-            WindowPhase::Expanded => self.request_collapse_dock(app, config_mgr),
-            WindowPhase::Collapsing => self.expand_dock(app, config_mgr),
-        }
+        let app_clone = app.clone();
+        self.run_on_window_thread(app, move |coord, cfg_mgr| {
+            let phase = coord.inner.lock().phase;
+            match phase {
+                WindowPhase::Collapsed | WindowPhase::Collapsing => {
+                    coord.expand_dock_on_window_thread(&app_clone, cfg_mgr)
+                }
+                WindowPhase::Expanded => {
+                    coord.request_collapse_dock_on_window_thread(&app_clone, cfg_mgr)
+                }
+            }
+        })
     }
 
     /// Updates runtime dock-pin state and emits `harbor://layout-changed`.
@@ -634,29 +733,41 @@ impl WindowCoordinator {
             state.phase
         };
 
-        window.set_always_on_top(cfg.always_on_top)?;
-        match phase {
-            WindowPhase::Collapsed | WindowPhase::Collapsing => {
-                self.apply_physical_bounds(&window, computed.collapsed_rect_phys)?;
+        let layout_phase = {
+            let _layout_guard = self.begin_layout_apply();
+            window.set_always_on_top(cfg.always_on_top)?;
+            match phase {
+                WindowPhase::Collapsed => {
+                    self.apply_physical_bounds(&window, computed.collapsed_rect_phys)?;
+                    WindowPhase::Collapsed
+                }
+                WindowPhase::Collapsing => {
+                    self.apply_physical_bounds(&window, computed.collapsed_rect_phys)?;
+                    self.epoch.fetch_add(1, Ordering::SeqCst);
+                    self.inner.lock().phase = WindowPhase::Collapsed;
+                    self.ensure_hotkey_unsuspended_on_collapse(app);
+                    WindowPhase::Collapsed
+                }
+                WindowPhase::Expanded => {
+                    self.apply_physical_bounds(&window, computed.expanded_rect_phys)?;
+                    let _ = window.set_focus();
+                    if let (Ok(pos), Ok(outer)) = (window.outer_position(), window.outer_size()) {
+                        tracing::info!(
+                            x = pos.x,
+                            y = pos.y,
+                            width = outer.width,
+                            height = outer.height,
+                            edge = ?cfg.edge,
+                            "Reapplied expanded window bounds"
+                        );
+                    }
+                    WindowPhase::Expanded
+                }
             }
-            WindowPhase::Expanded => {
-                self.apply_physical_bounds(&window, computed.expanded_rect_phys)?;
-                let _ = window.set_focus();
-                let pos = window.outer_position()?;
-                let outer = window.outer_size()?;
-                tracing::info!(
-                    x = pos.x,
-                    y = pos.y,
-                    width = outer.width,
-                    height = outer.height,
-                    edge = ?cfg.edge,
-                    "Reapplied expanded window bounds"
-                );
-            }
-        }
+        };
 
         let layout = WindowLayoutState {
-            expanded: phase == WindowPhase::Expanded,
+            expanded: layout_phase == WindowPhase::Expanded,
             edge: cfg.edge,
             dock_height: computed.dock_height_logical,
             handle_offset_y: computed.handle_offset_y_logical,
@@ -685,7 +796,7 @@ impl WindowCoordinator {
                 {
                     return;
                 }
-                if !win_shell::is_window_foreground(hwnd_raw) {
+                if !win_shell::is_window_or_owned_foreground(hwnd_raw) {
                     let app_focus = app_clone.clone();
                     let _ = app_clone.run_on_main_thread(move || {
                         if let Ok(win) = main_window(&app_focus) {
@@ -724,7 +835,7 @@ impl WindowCoordinator {
                     break;
                 }
                 if is_dragging
-                    || coord.is_applying_layout.load(Ordering::Acquire)
+                    || coord.is_applying_layout()
                     || coord.dialog_open_count.load(Ordering::Acquire) > 0
                     || coord.is_pinned()
                 {
@@ -732,7 +843,7 @@ impl WindowCoordinator {
                 }
 
                 let cfg_mgr = app_clone.state::<ConfigManager>();
-                if !cfg_mgr.snapshot().auto_collapse_on_blur {
+                if !cfg_mgr.auto_collapse_on_blur() {
                     continue;
                 }
 
@@ -768,7 +879,7 @@ impl WindowCoordinator {
 
     /// Handles `WindowEvent::ScaleFactorChanged` safely without interfering with active drags.
     pub fn handle_scale_factor_changed(&self, app: &AppHandle, config_mgr: &ConfigManager) {
-        if self.is_applying_layout.load(Ordering::Acquire) {
+        if self.is_applying_layout() {
             return;
         }
         let is_dragging = self.inner.lock().drag_session.is_some();
@@ -782,11 +893,10 @@ impl WindowCoordinator {
 
     /// Evaluates blur auto-collapse guardrails before requesting collapse.
     pub fn handle_window_blur(&self, app: &AppHandle, config_mgr: &ConfigManager) {
-        if self.is_applying_layout.load(Ordering::Acquire) {
+        if self.is_applying_layout() {
             return;
         }
-        let cfg = config_mgr.snapshot();
-        if !cfg.auto_collapse_on_blur || self.is_pinned() {
+        if !config_mgr.auto_collapse_on_blur() || self.is_pinned() {
             return;
         }
         if self.dialog_open_count.load(Ordering::Acquire) > 0 {
@@ -818,7 +928,12 @@ impl WindowCoordinator {
     ) -> AppResult<()> {
         let cfg = config_mgr.snapshot();
         let window = main_window(app)?;
-        let (work_area, scale) = resolve_active_work_area(&window, cfg.monitor_name.as_deref())?;
+        let (work_area, raw_scale) = resolve_active_work_area(&window, cfg.monitor_name.as_deref())?;
+        let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+            raw_scale
+        } else {
+            1.0
+        };
         let computed = compute_dock_layout(work_area, scale, cfg.edge, cfg.top_position);
 
         let (_cursor_x, cursor_y) = win_shell::get_cursor_pos()?;
@@ -831,9 +946,10 @@ impl WindowCoordinator {
         let min_y_phys = work_area.y + margin_phys;
         let max_y_phys = (work_area.y + work_area.height as i32 - collapsed_h_phys - margin_phys)
             .max(min_y_phys);
-        let work_area_logical_h = f64::from(work_area.height) / scale;
+        let work_area_logical_h = (f64::from(work_area.height) / scale).max(HANDLE_HEIGHT_LOGICAL);
         let max_top_logical = (work_area_logical_h - HANDLE_HEIGHT_LOGICAL - EDGE_MARGIN_LOGICAL)
-            .max(EDGE_MARGIN_LOGICAL);
+            .max(EDGE_MARGIN_LOGICAL)
+            .min((work_area_logical_h - HANDLE_HEIGHT_LOGICAL).max(0.0));
 
         let hwnd = window.hwnd()?;
         let hwnd_raw = hwnd.0 as isize;
@@ -865,6 +981,7 @@ impl WindowCoordinator {
 
         let thread_active = Arc::clone(&active);
         let thread_y_phys = Arc::clone(&current_y_phys);
+        let app_for_drag = app.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("harbor-handle-drag".to_owned())
             .spawn(move || {
@@ -879,11 +996,16 @@ impl WindowCoordinator {
                         if clamped_y != last_y {
                             last_y = clamped_y;
                             thread_y_phys.store(clamped_y, Ordering::Release);
-                            let _ = win_shell::move_window_no_resize_async(
-                                hwnd_raw,
-                                collapsed_x_phys,
-                                clamped_y,
-                            );
+                            let active_check = Arc::clone(&thread_active);
+                            let _ = app_for_drag.run_on_main_thread(move || {
+                                if active_check.load(Ordering::Acquire) {
+                                    let _ = win_shell::move_window_no_resize(
+                                        hwnd_raw,
+                                        collapsed_x_phys,
+                                        clamped_y,
+                                    );
+                                }
+                            });
                         }
                     }
                     std::thread::sleep(Duration::from_millis(DRAG_POLL_INTERVAL_MS));
@@ -929,24 +1051,33 @@ impl WindowCoordinator {
 
         session.active.store(false, Ordering::Release);
         let final_y_phys = session.current_y_phys.load(Ordering::Acquire);
-        let raw_top_logical =
-            f64::from(final_y_phys - session.work_area_top_phys) / session.scale_factor;
-        let clamped_final = raw_top_logical.clamp(EDGE_MARGIN_LOGICAL, session.max_top_logical);
+        let scale = if session.scale_factor.is_finite() && session.scale_factor > 0.0 {
+            session.scale_factor
+        } else {
+            1.0
+        };
+        let raw_top_logical = f64::from(final_y_phys - session.work_area_top_phys) / scale;
+        let min_top_logical = EDGE_MARGIN_LOGICAL.min(session.max_top_logical);
+        let clamped_final = raw_top_logical.clamp(min_top_logical, session.max_top_logical);
         let moved = (clamped_final - session.start_top_logical).abs() >= MIN_DRAG_COMMIT_DELTA_LOGICAL;
 
         let save_res = if moved {
             let rounded = (clamped_final * 10.0).round() / 10.0;
-            config_mgr.update_and_save(|cfg| {
-                cfg.top_position = rounded;
-                Ok(())
-            })
+            config_mgr
+                .update_and_save(|cfg| {
+                    cfg.top_position = rounded;
+                    Ok(cfg.clone())
+                })
+                .map(Some)
         } else {
-            Ok(())
+            Ok(None)
         };
 
         // Always restore/reapply window bounds even if saving `top_position` failed.
         let layout_res = self.reapply_current_layout(app, config_mgr);
-        save_res?;
+        if let Some(updated_cfg) = save_res? {
+            let _ = app.emit(EVENT_CONFIG_UPDATED, &updated_cfg);
+        }
         let layout = layout_res?;
         Ok(DragEndResult {
             moved,
@@ -955,8 +1086,18 @@ impl WindowCoordinator {
     }
 
     fn apply_physical_bounds(&self, window: &WebviewWindow, rect: PhysRect) -> AppResult<()> {
-        self.is_applying_layout.store(true, Ordering::Release);
-        let res: AppResult<()> = (|| {
+        let _layout_guard = self.begin_layout_apply();
+        let set_bounds_once = || -> AppResult<()> {
+            if let Ok(hwnd) = window.hwnd() {
+                return win_shell::set_window_bounds_phys(
+                    hwnd.0 as isize,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+            }
+
             let shrinking = window
                 .outer_size()
                 .map(|cur| rect.width < cur.width || rect.height < cur.height)
@@ -981,43 +1122,38 @@ impl WindowCoordinator {
                     rect.height,
                 )))?;
             }
-
-            // Re-check both outer_position and outer_size once to absorb cross-DPI or DWM clamping.
-            let actual_pos = window.outer_position()?;
-            let actual_size = window.outer_size()?;
-            if actual_pos.x != rect.x
-                || actual_pos.y != rect.y
-                || actual_size.width != rect.width
-                || actual_size.height != rect.height
-            {
-                window.set_position(tauri::Position::Physical(PhysicalPosition::new(
-                    rect.x, rect.y,
-                )))?;
-                window.set_size(tauri::Size::Physical(PhysicalSize::new(
-                    rect.width,
-                    rect.height,
-                )))?;
-                let retry_pos = window.outer_position()?;
-                let retry_size = window.outer_size()?;
-                if retry_pos.x != rect.x
-                    || retry_pos.y != rect.y
-                    || retry_size.width != rect.width
-                    || retry_size.height != rect.height
-                {
-                    tracing::warn!(
-                        expected = ?rect,
-                        actual_x = retry_pos.x,
-                        actual_y = retry_pos.y,
-                        actual_w = retry_size.width,
-                        actual_h = retry_size.height,
-                        "Window bounds diverged after retry"
-                    );
-                }
-            }
             Ok(())
-        })();
-        self.is_applying_layout.store(false, Ordering::Release);
-        res
+        };
+
+        set_bounds_once()?;
+
+        // Re-check both outer_position and outer_size once to absorb cross-DPI or DWM clamping.
+        let actual_pos = window.outer_position()?;
+        let actual_size = window.outer_size()?;
+        if actual_pos.x != rect.x
+            || actual_pos.y != rect.y
+            || actual_size.width != rect.width
+            || actual_size.height != rect.height
+        {
+            set_bounds_once()?;
+            let retry_pos = window.outer_position()?;
+            let retry_size = window.outer_size()?;
+            if retry_pos.x != rect.x
+                || retry_pos.y != rect.y
+                || retry_size.width != rect.width
+                || retry_size.height != rect.height
+            {
+                tracing::warn!(
+                    expected = ?rect,
+                    actual_x = retry_pos.x,
+                    actual_y = retry_pos.y,
+                    actual_w = retry_size.width,
+                    actual_h = retry_size.height,
+                    "Window bounds diverged after retry"
+                );
+            }
+        }
+        Ok(())
     }
 }
 

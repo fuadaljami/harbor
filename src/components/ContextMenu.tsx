@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useDockHorizontalBounds } from "../lib/dockBounds";
 import { getNextMenuFocusIndex, isMenuNavKey } from "../lib/menuNav";
+import { isNonFileUri } from "../lib/uri";
 import type { Category, DockItem } from "../types/dock";
 
 interface ContextMenuProps {
@@ -38,12 +39,18 @@ function canOpenFileLocation(item: DockItem): boolean {
   if (item.source === "Steam") {
     return Boolean(item.icon_source_path && item.icon_source_path.trim());
   }
-  const p = item.path.trim().toLowerCase();
-  if (!p) return false;
-  if (p.includes("://") || p.startsWith("ms-settings:") || p.startsWith("shell:")) {
+  const trimmed = item.path.trim();
+  if (!trimmed) return false;
+  return !isNonFileUri(trimmed);
+}
+
+function canRunAsAdmin(item: DockItem): boolean {
+  if (item.source === "Steam") {
     return false;
   }
-  return true;
+  const trimmed = item.path.trim();
+  if (!trimmed) return false;
+  return !isNonFileUri(trimmed);
 }
 
 export function ContextMenu({
@@ -63,6 +70,8 @@ export function ContextMenu({
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const triggerElementRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const getDockBounds = useDockHorizontalBounds();
   const [pos, setPos] = useState<{ left: number; top: number }>({
     left: x,
@@ -108,14 +117,14 @@ export function ContextMenu({
 
     const handlePointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
+        onCloseRef.current();
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (isMenuNavKey(e.key)) {
@@ -136,7 +145,7 @@ export function ContextMenu({
         items[nextIndex]?.focus();
       }
     };
-    const handleBlur = () => onClose();
+    const handleBlur = () => onCloseRef.current();
 
     window.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("keydown", handleKeyDown, true);
@@ -150,9 +159,10 @@ export function ContextMenu({
         trigger.focus();
       }
     };
-  }, [onClose]);
+  }, []);
 
   const locationAvailable = canOpenFileLocation(item);
+  const adminAvailable = canRunAsAdmin(item);
 
   return createPortal(
     <div
@@ -177,11 +187,12 @@ export function ContextMenu({
       <button
         type="button"
         role="menuitem"
+        disabled={!adminAvailable}
         onClick={() => {
           onClose();
           onLaunch(item, true);
         }}
-        className="w-full px-2 py-1.5 rounded flex items-center gap-2 text-left hover:bg-harbor-blurple hover:text-white transition-colors"
+        className="w-full px-2 py-1.5 rounded flex items-center gap-2 text-left hover:bg-harbor-blurple hover:text-white disabled:opacity-40 disabled:pointer-events-none transition-colors"
       >
         <Shield className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
         <span>Run as Administrator</span>

@@ -45,4 +45,16 @@ describe("icon store stale-signature guard", () => {
     );
     expect(succeeded?.["item-1"]?.url).toBe("asset://cached.png");
   });
+
+  it("drops in-flight resolution when the item was deleted from tracked entries", () => {
+    const current: Record<string, IconEntry> = {};
+    const next = applyIconFetchOutcome(
+      current,
+      "deleted-item",
+      "|deleted.exe|deleted.exe",
+      "asset://deleted.png",
+    );
+    expect(next).toBeNull();
+    expect(current["deleted-item"]).toBeUndefined();
+  });
 });

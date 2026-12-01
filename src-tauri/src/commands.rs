@@ -9,8 +9,8 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use crate::config::ConfigManager;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    build_target_dedup_key, normalize_path_key, Category, DockConfig, DockEdge, DockItem,
-    EdgeHandleStyle, ItemSource, RescanResult,
+    build_path_dismissal_key, build_target_dedup_key, normalize_path_key, Category, DockConfig,
+    DockEdge, DockItem, EdgeHandleStyle, ItemSource, RescanResult,
 };
 use crate::scanner::{
     discover_live, generate_manual_id, merge_discovered_items, ScanOutput, WindowsScanHost,
@@ -205,9 +205,15 @@ pub fn set_selected_category(
     category: String,
     config_mgr: State<'_, ConfigManager>,
 ) -> AppResult<DockConfig> {
+    apply_selected_category(&config_mgr, &category)
+}
+
+fn apply_selected_category(config_mgr: &ConfigManager, category: &str) -> AppResult<DockConfig> {
     let trimmed = category.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::InvalidInput("Category cannot be empty".to_owned()));
+    if !matches!(trimmed, "All" | "Games" | "Apps" | "Tools") {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid category '{trimmed}'"
+        )));
     }
     config_mgr.update_and_save(|cfg| {
         cfg.selected_category = trimmed.to_owned();
@@ -249,7 +255,13 @@ pub async fn launch_item(
         .find(|i| i.id == id)
         .ok_or_else(|| AppError::NotFound(format!("Shortcut '{id}' not found")))?;
 
-    let effective_admin = run_as_admin.unwrap_or(item.run_as_admin);
+    let effective_admin = resolve_launch_elevation(&item, run_as_admin)?;
+    let _uac_guard = if effective_admin {
+        Some(coord.begin_dialog())
+    } else {
+        None
+    };
+
     shell
         .launch_target(
             &item.path,
@@ -266,6 +278,28 @@ pub async fn launch_item(
     }
 
     Ok(LaunchItemResult { config, warning })
+}
+
+fn resolve_launch_elevation(
+    item: &DockItem,
+    run_as_admin_override: Option<bool>,
+) -> AppResult<bool> {
+    let target_is_uri = is_non_file_uri(&item.path);
+    if run_as_admin_override == Some(true) && target_is_uri {
+        return Err(AppError::InvalidInput(
+            "Administrator elevation is not supported for URI shortcuts".to_owned(),
+        ));
+    }
+    let effective_admin = run_as_admin_override.unwrap_or(item.run_as_admin);
+    if effective_admin && target_is_uri {
+        tracing::warn!(
+            id = %item.id,
+            path = %item.path,
+            "Ignoring legacy run_as_admin flag on URI shortcut and launching without elevation"
+        );
+        return Ok(false);
+    }
+    Ok(effective_admin)
 }
 
 fn persist_launch_count_or_warn(
@@ -301,7 +335,10 @@ pub async fn launch_system_tool(
     shell: State<'_, WinShell>,
 ) -> AppResult<()> {
     match tool {
-        SystemToolKind::Taskmgr => shell.launch_target("taskmgr.exe", "", None, false).await,
+        SystemToolKind::Taskmgr => {
+            let taskmgr = win_shell::system_executable_path(r"System32\taskmgr.exe");
+            shell.launch_target(&taskmgr, "", None, false).await
+        }
         SystemToolKind::Terminal => {
             let wt_path = std::env::var_os("LOCALAPPDATA")
                 .map(|dir| PathBuf::from(dir).join("Microsoft\\WindowsApps\\wt.exe"))
@@ -315,7 +352,8 @@ pub async fn launch_system_tool(
                     return Ok(());
                 }
             }
-            shell.launch_target("cmd.exe", "", None, false).await
+            let cmd = win_shell::system_executable_path(r"System32\cmd.exe");
+            shell.launch_target(&cmd, "", None, false).await
         }
         SystemToolKind::Lock => win_shell::lock_workstation(),
     }
@@ -403,7 +441,18 @@ pub fn add_item(
 pub fn update_item(
     input: UpdateItemInput,
     config_mgr: State<'_, ConfigManager>,
+    shell: State<'_, WinShell>,
 ) -> AppResult<DockConfig> {
+    let (old_lookup, new_lookup, updated_cfg) = apply_item_update(&config_mgr, input)?;
+    shell.invalidate_negative_cache_key(&old_lookup);
+    shell.invalidate_negative_cache_key(&new_lookup);
+    Ok(updated_cfg)
+}
+
+fn apply_item_update(
+    config_mgr: &ConfigManager,
+    input: UpdateItemInput,
+) -> AppResult<(String, String, DockConfig)> {
     let name = input.name.trim().to_owned();
     let path = input.path.trim().trim_matches('"').to_owned();
     if name.is_empty() {
@@ -415,10 +464,14 @@ pub fn update_item(
             return Err(AppError::NotFound(format!("Shortcut '{}' not found", input.id)));
         };
 
+        let old_lookup = existing.icon_lookup_path().to_owned();
         existing.name = name;
         if existing.source != ItemSource::Steam {
             if path.is_empty() {
                 return Err(AppError::InvalidInput("Target path is required".to_owned()));
+            }
+            if normalize_path_key(&existing.path) != normalize_path_key(&path) {
+                existing.working_dir = None;
             }
             existing.path = path;
         }
@@ -428,7 +481,8 @@ pub fn update_item(
         existing.custom_icon_path = normalize_optional_string(input.custom_icon_path);
         existing.run_as_admin = input.run_as_admin;
         existing.pinned = input.pinned;
-        Ok(cfg.clone())
+        let new_lookup = existing.icon_lookup_path().to_owned();
+        Ok((old_lookup, new_lookup, cfg.clone()))
     })
 }
 
@@ -528,6 +582,7 @@ pub async fn rescan_shortcuts(
         ));
     };
 
+    shell.clear_negative_cache();
     let scan = discover_live(&shell).await;
     let host = WindowsScanHost;
 
@@ -601,12 +656,52 @@ pub fn dismiss_missing_items(
 }
 
 #[tauri::command]
+pub fn set_hotkey_suspended(
+    app: AppHandle,
+    suspended: bool,
+    coord: State<'_, WindowCoordinator>,
+) -> AppResult<()> {
+    let _settings_guard = coord.lock_settings();
+    let was_suspended = coord.is_hotkey_suspended();
+    if suspended == was_suspended {
+        return Ok(());
+    }
+
+    let gs = app.global_shortcut();
+    let active_hotkey = coord.registered_hotkey();
+
+    if suspended {
+        if let Some(hotkey) = active_hotkey.as_deref() {
+            if let Err(err) = gs.unregister(hotkey) {
+                tracing::warn!(hotkey = %hotkey, error = %err, "Failed to suspend global hotkey");
+            }
+        }
+        coord.set_hotkey_suspended(true);
+    } else {
+        coord.set_hotkey_suspended(false);
+        if let Some(hotkey) = active_hotkey.as_deref() {
+            if let Err(err) = gs.register(hotkey) {
+                let warning = format!(
+                    "Global hotkey '{hotkey}' could not be restored ({err}). You can rebind it in Settings."
+                );
+                tracing::warn!(hotkey = %hotkey, error = %err, "Failed to restore suspended global hotkey");
+                coord.set_hotkey_state(None, Some(warning.clone()));
+                let _ = app.emit(EVENT_HOTKEY_WARNING, Some(warning));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
 pub fn update_settings(
     app: AppHandle,
     settings: SettingsUpdate,
     config_mgr: State<'_, ConfigManager>,
     coord: State<'_, WindowCoordinator>,
 ) -> AppResult<UpdateSettingsResult> {
+    let _settings_guard = coord.lock_settings();
     let new_hotkey = settings.global_hotkey.trim().to_owned();
     if new_hotkey.is_empty() {
         return Err(AppError::Hotkey("Global hotkey cannot be empty".to_owned()));
@@ -614,6 +709,7 @@ pub fn update_settings(
 
     let old_cfg = config_mgr.snapshot();
     let prev_registered = coord.registered_hotkey();
+    let was_suspended = coord.is_hotkey_suspended();
     let need_rebind =
         new_hotkey != old_cfg.global_hotkey || prev_registered.as_deref() != Some(new_hotkey.as_str());
     let need_startup_change = settings.start_with_windows != old_cfg.start_with_windows;
@@ -623,9 +719,11 @@ pub fn update_settings(
         need_rebind,
         need_startup_change,
         || {
-            if let Some(prev) = prev_registered.as_deref() {
-                if let Err(err) = gs.unregister(prev) {
-                    tracing::warn!(hotkey = %prev, error = %err, "Failed to unregister previous hotkey");
+            if !was_suspended {
+                if let Some(prev) = prev_registered.as_deref() {
+                    if let Err(err) = gs.unregister(prev) {
+                        tracing::warn!(hotkey = %prev, error = %err, "Failed to unregister previous hotkey");
+                    }
                 }
             }
             if let Err(err) = gs.register(new_hotkey.as_str()) {
@@ -636,7 +734,17 @@ pub fn update_settings(
                             error = %rb_err,
                             "Failed to restore previous hotkey after registration error"
                         );
+                        let warning = format!(
+                            "Global hotkey '{prev}' could not be restored ({rb_err}). You can rebind it in Settings."
+                        );
+                        coord.set_hotkey_suspended(false);
+                        coord.set_hotkey_state(None, Some(warning.clone()));
+                        let _ = app.emit(EVENT_HOTKEY_WARNING, Some(warning));
+                    } else {
+                        coord.set_hotkey_suspended(false);
                     }
+                } else {
+                    coord.set_hotkey_suspended(false);
                 }
                 return Err(AppError::Hotkey(format!(
                     "Failed to register global shortcut '{new_hotkey}': {err}"
@@ -647,10 +755,19 @@ pub fn update_settings(
         || {
             let _ = gs.unregister(new_hotkey.as_str());
             if let Some(prev) = prev_registered.as_deref() {
-                gs.register(prev).map_err(|err| {
-                    AppError::Hotkey(format!("Failed to restore hotkey '{prev}': {err}"))
-                })?;
+                if let Err(err) = gs.register(prev) {
+                    let warning = format!(
+                        "Global hotkey '{prev}' could not be restored ({err}). You can rebind it in Settings."
+                    );
+                    coord.set_hotkey_suspended(false);
+                    coord.set_hotkey_state(None, Some(warning.clone()));
+                    let _ = app.emit(EVENT_HOTKEY_WARNING, Some(warning));
+                    return Err(AppError::Hotkey(format!(
+                        "Failed to restore hotkey '{prev}': {err}"
+                    )));
+                }
             }
+            coord.set_hotkey_suspended(false);
             Ok(())
         },
         || win_shell::set_start_with_windows(settings.start_with_windows),
@@ -670,14 +787,23 @@ pub fn update_settings(
         },
     )?;
 
+    coord.set_hotkey_suspended(false);
     if need_rebind {
         coord.set_hotkey_state(Some(new_hotkey), None);
         let _ = app.emit(EVENT_HOTKEY_WARNING, Option::<String>::None);
+    } else if was_suspended {
+        if let Some(prev) = prev_registered.as_deref() {
+            if let Err(err) = gs.register(prev) {
+                let warning = format!(
+                    "Global hotkey '{prev}' could not be restored ({err}). You can rebind it in Settings."
+                );
+                coord.set_hotkey_state(None, Some(warning.clone()));
+                let _ = app.emit(EVENT_HOTKEY_WARNING, Some(warning));
+            }
+        }
     }
 
-    if updated_cfg.edge != old_cfg.edge {
-        coord.update_tray_edge_label(updated_cfg.edge);
-    }
+    coord.update_tray_edge_label(updated_cfg.edge);
 
     let layout = coord.reapply_current_layout(&app, &config_mgr)?;
     let hotkey_warning = coord.hotkey_warning();
@@ -820,6 +946,20 @@ pub async fn pick_icon_file(
     }
 }
 
+const ALLOWED_DROP_EXTENSIONS: &[&str] = &["exe", "lnk", "bat", "cmd", "msc"];
+
+fn is_allowed_drop_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ALLOWED_DROP_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            })
+}
+
 #[tauri::command]
 pub async fn pin_dropped_files(
     paths: Vec<String>,
@@ -837,7 +977,7 @@ pub async fn pin_dropped_files(
             continue;
         }
         let path = Path::new(trimmed);
-        if !path.exists() {
+        if !is_allowed_drop_file(path) {
             skipped += 1;
             continue;
         }
@@ -932,14 +1072,25 @@ fn merge_dropped_items(
     let mut local_skipped = initial_skipped;
 
     for item in prepared {
-        let dedup_key = build_target_dedup_key(&canonicalize_or_norm(&item.path), &item.arguments);
         let path_key = canonicalize_or_norm(&item.path);
+        let dedup_key = build_target_dedup_key(&path_key, &item.arguments);
         let norm_key = normalize_path_key(&item.path);
-        if !existing_keys.insert(dedup_key) {
+        let item_dismissal_key = item.dismissal_key();
+        let canon_dismissal_key = build_path_dismissal_key(&path_key, &item.arguments);
+        let norm_dismissal_key = build_path_dismissal_key(&norm_key, &item.arguments);
+        if !existing_keys.insert(dedup_key.clone()) {
             local_skipped += 1;
             continue;
         }
-        cfg.dismissed.retain(|d| d != &path_key && d != &norm_key);
+        cfg.dismissed.retain(|d| {
+            if d.contains('\0') {
+                d != &item_dismissal_key
+                    && d != &canon_dismissal_key
+                    && d != &norm_dismissal_key
+            } else {
+                d != &path_key && d != &norm_key
+            }
+        });
         cfg.items.push(item);
         added_count += 1;
     }
@@ -951,9 +1102,10 @@ fn canonicalize_or_norm(raw: &str) -> String {
     if is_non_file_uri(raw) {
         return normalize_path_key(raw);
     }
-    let path = Path::new(raw.trim().trim_matches('"'));
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    normalize_path_key(&resolved.to_string_lossy())
+    let path = win_shell::strip_verbatim_prefix(Path::new(raw.trim().trim_matches('"')));
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    let clean = win_shell::strip_verbatim_prefix(&resolved);
+    normalize_path_key(&clean.to_string_lossy())
 }
 
 fn normalize_optional_string(opt: Option<String>) -> Option<String> {
@@ -1197,5 +1349,107 @@ mod tests {
         let msg3 = err3.to_string();
         assert!(msg3.contains("Save failed"));
         assert!(msg3.contains("hotkey rollback failed"));
+    }
+
+    #[test]
+    fn update_item_clears_stale_working_dir_on_path_change_and_rejects_invalid_category(
+    ) -> AppResult<()> {
+        let root = make_temp_dir("cmd_validation")?;
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::write(exe_dir.join("portable.flag"), b"")?;
+
+        let paths = AppPaths::resolve_from(&exe_dir, None)?;
+        let (manager, _) = ConfigManager::load_or_init(paths)?;
+
+        // Invalid category is rejected.
+        assert!(apply_selected_category(&manager, "Bogus").is_err());
+        let valid = apply_selected_category(&manager, "Tools")?;
+        assert_eq!(valid.selected_category, "Tools");
+
+        // Update item changing path clears old working_dir.
+        manager.add_manual_item(DockItem {
+            id: "lnk-1".to_owned(),
+            name: "Old App".to_owned(),
+            path: r"C:\Apps\Old\old.exe".to_owned(),
+            arguments: String::new(),
+            working_dir: Some(r"C:\Apps\Old".to_owned()),
+            description: String::new(),
+            category: Category::Apps,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::StartMenu,
+            steam_app_id: None,
+            launch_count: 0,
+        })?;
+
+        let (_, _, updated) = apply_item_update(
+            &manager,
+            UpdateItemInput {
+                id: "lnk-1".to_owned(),
+                name: "New App".to_owned(),
+                path: r"C:\Apps\New\new.exe".to_owned(),
+                arguments: String::new(),
+                description: String::new(),
+                category: Category::Apps,
+                custom_icon_path: None,
+                run_as_admin: false,
+                pinned: false,
+            },
+        )?;
+        assert_eq!(updated.items[0].working_dir, None);
+
+        // Allowed drop filter accepts only executable/shortcut files.
+        let txt_file = root.join("notes.txt");
+        let exe_file = root.join("tool.EXE");
+        std::fs::write(&txt_file, b"hi")?;
+        std::fs::write(&exe_file, b"exe")?;
+        assert!(!is_allowed_drop_file(&root));
+        assert!(!is_allowed_drop_file(&txt_file));
+        assert!(is_allowed_drop_file(&exe_file));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_launch_elevation_allows_legacy_uri_normal_launch_but_rejects_explicit_override() {
+        let make_item = |path: &str, run_as_admin: bool, source: ItemSource| DockItem {
+            id: "u1".to_owned(),
+            name: "Shortcut".to_owned(),
+            path: path.to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Tools,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin,
+            pinned: false,
+            source,
+            steam_app_id: None,
+            launch_count: 0,
+        };
+
+        for (path, source) in [
+            ("ms-settings:", ItemSource::System),
+            ("shell:RecycleBinFolder", ItemSource::System),
+            ("steam://rungameid/730", ItemSource::Steam),
+        ] {
+            let legacy = make_item(path, true, source);
+            assert_eq!(resolve_launch_elevation(&legacy, None).ok(), Some(false));
+            assert!(resolve_launch_elevation(&legacy, Some(true)).is_err());
+            assert_eq!(
+                resolve_launch_elevation(&legacy, Some(false)).ok(),
+                Some(false)
+            );
+        }
+
+        let exe = make_item(r"C:\Windows\System32\notepad.exe", true, ItemSource::Manual);
+        assert_eq!(resolve_launch_elevation(&exe, None).ok(), Some(true));
+        assert_eq!(resolve_launch_elevation(&exe, Some(true)).ok(), Some(true));
+        assert_eq!(resolve_launch_elevation(&exe, Some(false)).ok(), Some(false));
     }
 }

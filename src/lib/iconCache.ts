@@ -15,7 +15,7 @@ export function applyIconFetchOutcome(
   resolvedUrl: string | null,
 ): Record<string, IconEntry> | null {
   const latest = currentEntries[itemId];
-  if (latest && latest.signature !== requestSignature) {
+  if (!latest || latest.signature !== requestSignature) {
     return null;
   }
   return {
