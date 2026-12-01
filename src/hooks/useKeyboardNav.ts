@@ -2,6 +2,7 @@ import { useEffect, useRef, type RefObject } from "react";
 import type { DockItem } from "../types/dock";
 import {
   categoryForShortcutDigit,
+  cycleCategory,
   resolveHighlightAfterListChange,
   stepHighlightedId,
   type RailCategory,
@@ -10,6 +11,7 @@ import {
 interface UseKeyboardNavOptions {
   expanded: boolean;
   isClosing: boolean;
+  selectedCategory: RailCategory;
   itemsById: ReadonlyMap<string, DockItem>;
   visibleIds: readonly string[];
   highlightedId: string | null;
@@ -82,9 +84,74 @@ function shouldDeferEnterToFocusedControl(
   return role === "button" || role === "menuitem" || role === "switch";
 }
 
+function isInteractiveControl(el: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (
+    tag === "BUTTON" ||
+    tag === "A" ||
+    tag === "SUMMARY" ||
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    el.isContentEditable
+  ) {
+    return true;
+  }
+  const role = el.getAttribute("role");
+  return (
+    role === "button" ||
+    role === "link" ||
+    role === "menuitem" ||
+    role === "switch" ||
+    role === "tab" ||
+    role === "checkbox" ||
+    role === "radio" ||
+    role === "combobox" ||
+    role === "textbox"
+  );
+}
+
+function shouldInterceptTabForCategoryCycle(
+  target: EventTarget | null,
+  activeEl: Element | null,
+): boolean {
+  const focused =
+    target instanceof HTMLElement &&
+    target !== document.body &&
+    target !== document.documentElement
+      ? target
+      : activeEl instanceof HTMLElement
+        ? activeEl
+        : null;
+
+  if (
+    !focused ||
+    focused === document.body ||
+    focused === document.documentElement
+  ) {
+    return true;
+  }
+  if (isEditableTarget(focused) || isInteractiveControl(focused)) {
+    return false;
+  }
+  if (
+    focused.closest(
+      'button, a, input, textarea, select, [contenteditable="true"], [role="button"], [role="menuitem"], [role="switch"], [role="tab"], header, nav, aside, footer',
+    )
+  ) {
+    return false;
+  }
+  return (
+    focused.hasAttribute("data-shortcut-id") ||
+    focused.hasAttribute("data-shortcut-list") ||
+    focused.hasAttribute("data-dock-main-panel")
+  );
+}
+
 export function useKeyboardNav({
   expanded,
   isClosing,
+  selectedCategory,
   itemsById,
   visibleIds,
   highlightedId,
@@ -204,6 +271,20 @@ export function useKeyboardNav({
         return;
       }
 
+      if (
+        e.key === "Tab" &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        shouldInterceptTabForCategoryCycle(e.target, document.activeElement)
+      ) {
+        e.preventDefault();
+        onSelectCategory(
+          cycleCategory(selectedCategory, e.shiftKey ? "prev" : "next"),
+        );
+        return;
+      }
+
       if (e.ctrlKey && !e.altKey && !e.metaKey) {
         const cat = categoryForShortcutDigit(e.key);
         if (cat !== null) {
@@ -273,6 +354,7 @@ export function useKeyboardNav({
   }, [
     expanded,
     isClosing,
+    selectedCategory,
     itemsById,
     visibleIds,
     highlightedId,

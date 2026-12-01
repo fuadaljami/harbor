@@ -145,6 +145,8 @@ const tauriIpc: HarborIpc = {
     invoke<DockConfig>("dismiss_missing_items", { ids }),
   updateSettings: (settings: SettingsUpdate) =>
     invoke<UpdateSettingsResult>("update_settings", { settings }),
+  setHotkeySuspended: (suspended: boolean) =>
+    invoke<void>("set_hotkey_suspended", { suspended }),
   pickExecutableFile: () => invoke<string | null>("pick_executable_file"),
   pickIconFile: () => invoke<string | null>("pick_icon_file"),
   pinDroppedFiles: (paths: string[], category: Category) =>
@@ -275,6 +277,10 @@ export const ipc: HarborIpc = {
     shouldUseBrowserMock()
       ? (await getMock()).updateSettings(settings)
       : tauriIpc.updateSettings(settings),
+  setHotkeySuspended: async (suspended) =>
+    shouldUseBrowserMock()
+      ? (await getMock()).setHotkeySuspended(suspended)
+      : tauriIpc.setHotkeySuspended(suspended),
   pickExecutableFile: async () =>
     shouldUseBrowserMock()
       ? (await getMock()).pickExecutableFile()

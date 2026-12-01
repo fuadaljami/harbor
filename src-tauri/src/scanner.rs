@@ -7,11 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use crate::config::is_key_dismissed;
+use crate::config::{is_key_dismissed, is_non_steam_dismissed};
 use crate::error::AppResult;
 use crate::models::{
-    build_target_dedup_key, normalize_path_key, Category, DockConfig, DockItem, ItemSource,
-    RescanResult,
+    build_path_dismissal_key, build_target_dedup_key, normalize_path_key, Category, DockConfig,
+    DockItem, ItemSource, RescanResult,
 };
 use crate::win_shell::{
     hex_encode, is_drive_mounted, is_non_file_uri, read_steam_install_path,
@@ -20,6 +20,7 @@ use crate::win_shell::{
 
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_STEAM_EXE_DEPTH: usize = 3;
+const MAX_VDF_DEPTH: usize = 32;
 const LNK_CONCURRENCY: usize = 8;
 
 static MANUAL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -37,9 +38,12 @@ pub trait ScanHost: Send + Sync {
         if is_non_file_uri(raw_path) {
             return normalize_path_key(raw_path);
         }
-        let path = Path::new(raw_path.trim().trim_matches('"'));
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        normalize_path_key(&resolved.to_string_lossy())
+        let path = crate::win_shell::strip_verbatim_prefix(Path::new(
+            raw_path.trim().trim_matches('"'),
+        ));
+        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+        let clean = crate::win_shell::strip_verbatim_prefix(&resolved);
+        normalize_path_key(&clean.to_string_lossy())
     }
 }
 
@@ -171,11 +175,11 @@ pub async fn discover_live(shell: &WinShell) -> ScanOutput {
         )
     });
 
-    let resolved_map = resolve_lnk_batch(shell, lnk_paths).await;
+    let resolved_map = resolve_lnk_batch(shell, &lnk_paths).await;
     tokio::task::spawn_blocking(move || {
         let host = WindowsScanHost;
         let resolver = MapShortcutResolver(&resolved_map);
-        let mut output = discover_items(&env, &resolver, &host);
+        let mut output = discover_items_with_links(&env, Some(lnk_paths), &resolver, &host);
         merge_unique_paths(&mut output.failed_scan_paths, &mut pre_failed_paths);
         output
     })
@@ -206,7 +210,7 @@ pub async fn scan_and_merge_live(
 
 async fn resolve_lnk_batch(
     shell: &WinShell,
-    lnk_paths: Vec<PathBuf>,
+    lnk_paths: &[PathBuf],
 ) -> HashMap<PathBuf, ResolvedLnk> {
     let sem = Arc::new(Semaphore::new(LNK_CONCURRENCY));
     let mut join_set = tokio::task::JoinSet::new();
@@ -214,12 +218,13 @@ async fn resolve_lnk_batch(
     for path in lnk_paths {
         let shell_cloned = shell.clone();
         let sem_cloned = Arc::clone(&sem);
+        let path_owned = path.clone();
         join_set.spawn(async move {
             let Ok(_permit) = sem_cloned.acquire_owned().await else {
                 return None;
             };
-            match shell_cloned.resolve_lnk(path.clone()).await {
-                Ok(Some(resolved)) => Some((path, resolved)),
+            match shell_cloned.resolve_lnk(path_owned.clone()).await {
+                Ok(Some(resolved)) => Some((path_owned, resolved)),
                 _ => None,
             }
         });
@@ -238,6 +243,15 @@ async fn resolve_lnk_batch(
 /// with canonical deduplication.
 pub fn discover_items(
     env: &ScanEnvironment,
+    resolver: &dyn ShortcutResolver,
+    host: &dyn ScanHost,
+) -> ScanOutput {
+    discover_items_with_links(env, None, resolver, host)
+}
+
+fn discover_items_with_links(
+    env: &ScanEnvironment,
+    precollected_lnks: Option<Vec<PathBuf>>,
     resolver: &dyn ShortcutResolver,
     host: &dyn ScanHost,
 ) -> ScanOutput {
@@ -269,10 +283,16 @@ pub fn discover_items(
     }
 
     // 3. Start Menu `.lnk` shortcuts (User + Common folders).
-    let mut lnk_files = Vec::new();
-    for dir in &env.start_menu_dirs {
-        collect_start_menu_dir_links(dir, host, &mut lnk_files, &mut failed_scan_paths);
-    }
+    let mut lnk_files = match precollected_lnks {
+        Some(paths) => paths,
+        None => {
+            let mut collected = Vec::new();
+            for dir in &env.start_menu_dirs {
+                collect_start_menu_dir_links(dir, host, &mut collected, &mut failed_scan_paths);
+            }
+            collected
+        }
+    };
     // Sort deterministically so User/Common collisions choose consistently.
     lnk_files.sort();
 
@@ -365,7 +385,27 @@ pub fn merge_discovered_items(
         } else {
             let norm_path = normalize_path_key(&candidate.path);
             let canon_path = host.canonicalize_key(&candidate.path);
-            if is_key_dismissed(&config.dismissed, &canon_path, &norm_path) {
+            let item_dismissal = candidate.dismissal_key();
+            let norm_dismissal = build_path_dismissal_key(&norm_path, &candidate.arguments);
+            let canon_dismissal = build_path_dismissal_key(&canon_path, &candidate.arguments);
+            let icon_norm_path = candidate
+                .icon_source_path
+                .as_deref()
+                .map(normalize_path_key)
+                .unwrap_or_default();
+            if is_non_steam_dismissed(
+                &config.dismissed,
+                &[
+                    item_dismissal.as_str(),
+                    canon_dismissal.as_str(),
+                    norm_dismissal.as_str(),
+                ],
+                &[
+                    canon_path.as_str(),
+                    norm_path.as_str(),
+                    icon_norm_path.as_str(),
+                ],
+            ) {
                 continue;
             }
             let norm_key = build_target_dedup_key(&norm_path, &candidate.arguments);
@@ -450,7 +490,14 @@ fn is_under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
     let path_norm = normalize_path_key(&path.to_string_lossy());
     roots.iter().any(|root| {
         let root_norm = normalize_path_key(&root.to_string_lossy());
-        !root_norm.is_empty() && path_norm.starts_with(&root_norm)
+        let root_trimmed = root_norm.trim_end_matches('\\');
+        if root_trimmed.is_empty() {
+            return false;
+        }
+        path_norm == root_trimmed
+            || path_norm
+                .strip_prefix(root_trimmed)
+                .is_some_and(|rest| rest.starts_with('\\'))
     })
 }
 
@@ -1167,7 +1214,24 @@ fn tokenize_vdf(input: &str) -> Vec<VdfToken> {
     tokens
 }
 
-fn parse_vdf_block(tokens: &[VdfToken], idx: &mut usize, inside_braces: bool) -> Vec<(String, VdfValue)> {
+fn skip_vdf_block(tokens: &[VdfToken], idx: &mut usize) {
+    let mut depth = 1_usize;
+    while *idx < tokens.len() && depth > 0 {
+        match &tokens[*idx] {
+            VdfToken::OpenBrace => depth += 1,
+            VdfToken::CloseBrace => depth -= 1,
+            VdfToken::Word(_) => {}
+        }
+        *idx += 1;
+    }
+}
+
+fn parse_vdf_block(
+    tokens: &[VdfToken],
+    idx: &mut usize,
+    inside_braces: bool,
+    depth: usize,
+) -> Vec<(String, VdfValue)> {
     let mut entries = Vec::new();
     while *idx < tokens.len() {
         match &tokens[*idx] {
@@ -1189,8 +1253,12 @@ fn parse_vdf_block(tokens: &[VdfToken], idx: &mut usize, inside_braces: bool) ->
                 match &tokens[*idx] {
                     VdfToken::OpenBrace => {
                         *idx += 1;
-                        let nested = parse_vdf_block(tokens, idx, true);
-                        entries.push((key_owned, VdfValue::Map(nested)));
+                        if depth >= MAX_VDF_DEPTH {
+                            skip_vdf_block(tokens, idx);
+                        } else {
+                            let nested = parse_vdf_block(tokens, idx, true, depth + 1);
+                            entries.push((key_owned, VdfValue::Map(nested)));
+                        }
                     }
                     VdfToken::Word(val) => {
                         let val_owned = val.clone();
@@ -1213,7 +1281,7 @@ fn parse_vdf_block(tokens: &[VdfToken], idx: &mut usize, inside_braces: bool) ->
 fn parse_vdf(input: &str) -> Vec<(String, VdfValue)> {
     let tokens = tokenize_vdf(input);
     let mut idx = 0;
-    parse_vdf_block(&tokens, &mut idx, false)
+    parse_vdf_block(&tokens, &mut idx, false, 0)
 }
 
 /// Extracts all Steam library folder roots from `libraryfolders.vdf`, deduplicated.
@@ -1271,7 +1339,11 @@ pub fn parse_app_manifest(acf_text: &str) -> Option<SteamAppManifest> {
         .trim()
         .to_owned();
 
-    if appid.is_empty() || name.is_empty() || installdir.is_empty() {
+    if appid.is_empty()
+        || !appid.bytes().all(|b| b.is_ascii_digit())
+        || name.is_empty()
+        || !is_safe_steam_installdir(&installdir)
+    {
         return None;
     }
 
@@ -1280,6 +1352,20 @@ pub fn parse_app_manifest(acf_text: &str) -> Option<SteamAppManifest> {
         name,
         installdir,
     })
+}
+
+fn is_safe_steam_installdir(installdir: &str) -> bool {
+    if installdir.is_empty() || installdir.contains(':') {
+        return false;
+    }
+    let mut has_component = false;
+    for component in Path::new(installdir).components() {
+        match component {
+            std::path::Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
 }
 
 /// Strips trademark/copyright symbols (`®`, `™`, `©`) and collapses extra spaces from Steam names.
@@ -2114,5 +2200,155 @@ mod tests {
         let discovered_steam = HashMap::new();
         let missing = compute_missing_ids(&config, &scan, &discovered_steam, &host);
         assert_eq!(missing, vec!["missing_exe".to_owned()]);
+    }
+
+    #[test]
+    fn validates_steam_manifest_fields_and_bounds_vdf_recursion() {
+        assert!(parse_app_manifest(
+            r#""AppState" { "appid" "730" "name" "CS2" "installdir" "Counter-Strike" }"#
+        )
+        .is_some());
+        assert!(parse_app_manifest(
+            r#""AppState" { "appid" "730?evil=1" "name" "Bad" "installdir" "CS2" }"#
+        )
+        .is_none());
+        assert!(parse_app_manifest(
+            r#""AppState" { "appid" "730" "name" "Bad" "installdir" "..\\..\\Windows" }"#
+        )
+        .is_none());
+        assert!(parse_app_manifest(
+            r#""AppState" { "appid" "730" "name" "Bad" "installdir" "C:\\Windows" }"#
+        )
+        .is_none());
+
+        // Deeply nested VDF must not stack-overflow.
+        let mut deep_vdf = String::from("\"root\" ");
+        for i in 0..5000 {
+            deep_vdf.push_str(&format!("{{ \"k{i}\" "));
+        }
+        deep_vdf.push_str("\"leaf\"");
+        for _ in 0..5000 {
+            deep_vdf.push_str(" }");
+        }
+        let parsed = parse_vdf(&deep_vdf);
+        assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn is_under_any_root_requires_path_separator_boundary() {
+        let roots = vec![PathBuf::from(r"D:\Steam")];
+        assert!(is_under_any_root(
+            Path::new(r"D:\Steam\steamapps\common\Hades\Hades.exe"),
+            &roots
+        ));
+        assert!(!is_under_any_root(
+            Path::new(r"D:\SteamLibrary\steamapps\common\CS2\cs2.exe"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn argument_aware_dismissal_does_not_suppress_other_profiles() {
+        let mut config = DockConfig::default();
+        let make_edge = |id: &str, args: &str| DockItem {
+            id: id.to_owned(),
+            name: format!("Edge {args}"),
+            path: r"C:\Program Files\Edge\msedge.exe".to_owned(),
+            arguments: args.to_owned(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Apps,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::StartMenu,
+            steam_app_id: None,
+            launch_count: 0,
+        };
+
+        let profile1 = make_edge("scn_p1", r#"--profile-directory="Profile 1""#);
+        let profile2 = make_edge("scn_p2", r#"--profile-directory="Profile 2""#);
+        config.dismissed.push(profile2.dismissal_key());
+
+        let scan = ScanOutput {
+            discovered: vec![profile1.clone(), profile2],
+            steam_root_available: false,
+            unavailable_steam_roots: Vec::new(),
+            failed_scan_paths: Vec::new(),
+            steam_vdf_failed: false,
+            steam_incomplete_roots: Vec::new(),
+        };
+        let host = FakeHost::all_available();
+        let res = merge_discovered_items(&mut config, &scan, &host);
+        assert_eq!(res.added, 1);
+        assert_eq!(config.items, vec![profile1]);
+    }
+
+    #[test]
+    fn legacy_plain_path_dismissal_matches_args_while_new_delimited_key_is_exact() {
+        let mut config = DockConfig::default();
+        let make_shortcut = |id: &str, path: &str, args: &str| DockItem {
+            id: id.to_owned(),
+            name: format!("App {id}"),
+            path: path.to_owned(),
+            arguments: args.to_owned(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Apps,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::StartMenu,
+            steam_app_id: None,
+            launch_count: 0,
+        };
+
+        // 1. Legacy plain-path dismissal (no `\0`) suppresses pre-upgrade argument-bearing shortcuts (e.g., PWAs).
+        config
+            .dismissed
+            .push(r"c:\program files\chrome\chrome_proxy.exe".to_owned());
+        let pwa = make_shortcut(
+            "scn_pwa",
+            r"C:\Program Files\Chrome\chrome_proxy.exe",
+            "--app-id=abc",
+        );
+        let chrome_plain = make_shortcut("scn_chrome", r"C:\Program Files\Chrome\chrome_proxy.exe", "");
+
+        // 2. New empty-arg dismissal (`path\0`) suppresses only arg-less shortcut, not profile shortcuts.
+        let edge_plain = make_shortcut("scn_edge0", r"C:\Program Files\Edge\msedge.exe", "");
+        let edge_p1 = make_shortcut(
+            "scn_edge1",
+            r"C:\Program Files\Edge\msedge.exe",
+            r#"--profile-directory="Profile 1""#,
+        );
+        let edge_p2 = make_shortcut(
+            "scn_edge2",
+            r"C:\Program Files\Edge\msedge.exe",
+            r#"--profile-directory="Profile 2""#,
+        );
+        config.dismissed.push(edge_plain.dismissal_key());
+        config.dismissed.push(edge_p2.dismissal_key());
+
+        let scan = ScanOutput {
+            discovered: vec![
+                pwa,
+                chrome_plain,
+                edge_plain,
+                edge_p1.clone(),
+                edge_p2,
+            ],
+            steam_root_available: false,
+            unavailable_steam_roots: Vec::new(),
+            failed_scan_paths: Vec::new(),
+            steam_vdf_failed: false,
+            steam_incomplete_roots: Vec::new(),
+        };
+
+        let host = FakeHost::all_available();
+        let res = merge_discovered_items(&mut config, &scan, &host);
+        assert_eq!(res.added, 1);
+        assert_eq!(config.items, vec![edge_p1]);
     }
 }

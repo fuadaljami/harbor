@@ -118,14 +118,20 @@ impl DockItem {
     /// Computes the stable dismissal key for this item.
     #[must_use]
     pub fn dismissal_key(&self) -> String {
-        build_dismissal_key(
-            self.source,
-            self.steam_app_id.as_deref(),
-            self.icon_source_path
-                .as_deref()
-                .filter(|_| self.source != ItemSource::Steam)
-                .unwrap_or(&self.path),
-        )
+        if self.source == ItemSource::Steam {
+            return build_dismissal_key(
+                self.source,
+                self.steam_app_id.as_deref(),
+                &self.path,
+            );
+        }
+        let target = self
+            .icon_source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.path);
+        build_path_dismissal_key(&normalize_path_key(target), &self.arguments)
     }
 }
 
@@ -151,10 +157,39 @@ pub fn build_dismissal_key(
 #[must_use]
 pub fn normalize_path_key(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim();
-    if trimmed.contains("://") {
-        trimmed.to_ascii_lowercase()
+    let stripped = if let Some(unc) = trimmed.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{unc}")
+    } else if let Some(local) = trimmed.strip_prefix("\\\\?\\") {
+        local.to_owned()
     } else {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
+        trimmed.to_owned()
+    };
+    if stripped.contains("://") {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    }
+}
+
+/// Formats a versioned non-Steam dismissal key (`path\0` or `path\0args`) so new
+/// empty-argument dismissals stay distinct from legacy plain-path entries.
+#[must_use]
+pub fn build_path_dismissal_key(path_key: &str, arguments: &str) -> String {
+    let clean_path = path_key.trim();
+    if clean_path.is_empty() {
+        return String::new();
+    }
+    let clean_args = arguments.trim();
+    format!("{clean_path}\0{clean_args}")
+}
+
+/// Normalizes a persisted dismissal key while preserving `\0`-delimited keys and legacy keys.
+#[must_use]
+pub fn normalize_dismissal_key(raw: &str) -> String {
+    if let Some((path_part, args_part)) = raw.split_once('\0') {
+        build_path_dismissal_key(&normalize_path_key(path_part), args_part)
+    } else {
+        normalize_path_key(raw)
     }
 }
 
@@ -319,6 +354,50 @@ mod tests {
             steam_app_id: None,
             launch_count: 0,
         };
-        assert_eq!(app.dismissal_key(), "c:\\windows\\system32\\notepad.exe");
+        assert_eq!(app.dismissal_key(), "c:\\windows\\system32\\notepad.exe\0");
+    }
+
+    #[test]
+    fn dismissal_key_preserves_arguments_and_strips_verbatim_prefixes() {
+        let profile_a = DockItem {
+            id: "a".to_owned(),
+            name: "Edge A".to_owned(),
+            path: r"\\?\C:\Program Files\Edge\msedge.exe".to_owned(),
+            arguments: r#"--profile-directory="Profile 1""#.to_owned(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Apps,
+            custom_icon_path: None,
+            icon_source_path: Some("   ".to_owned()),
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::StartMenu,
+            steam_app_id: None,
+            launch_count: 0,
+        };
+        let profile_b = DockItem {
+            arguments: r#"--profile-directory="Profile 2""#.to_owned(),
+            ..profile_a.clone()
+        };
+        let plain = DockItem {
+            arguments: String::new(),
+            ..profile_a.clone()
+        };
+
+        assert_ne!(profile_a.dismissal_key(), profile_b.dismissal_key());
+        assert_eq!(plain.dismissal_key(), "c:\\program files\\edge\\msedge.exe\0");
+        assert_eq!(
+            normalize_dismissal_key(&plain.dismissal_key()),
+            "c:\\program files\\edge\\msedge.exe\0"
+        );
+        assert_eq!(
+            normalize_dismissal_key(&profile_a.dismissal_key()),
+            "c:\\program files\\edge\\msedge.exe\0--profile-directory=\"Profile 1\""
+        );
+        // Legacy plain-path entry (no `\0`) remains untouched without adding `\0`.
+        assert_eq!(
+            normalize_dismissal_key(r"C:/Program Files/Edge/msedge.exe"),
+            "c:\\program files\\edge\\msedge.exe"
+        );
     }
 }

@@ -15,11 +15,12 @@ pub struct LogGuard {
 /// Initializes daily rotating disk logs inside `logs_dir` (and stderr in debug builds).
 pub fn init_logging(logs_dir: &Path) -> AppResult<LogGuard> {
     std::fs::create_dir_all(logs_dir)?;
-    prune_old_logs(logs_dir, MAX_RETAINED_LOGS);
+    prune_old_logs(logs_dir, MAX_RETAINED_LOGS.saturating_sub(1));
 
     let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix("harbor.log")
+        .max_log_files(MAX_RETAINED_LOGS)
         .build(logs_dir)
         .map_err(|err| {
             AppError::Config(format!("Failed to initialize log file appender: {err}"))

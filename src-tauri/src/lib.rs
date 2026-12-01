@@ -26,8 +26,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Register single-instance FIRST so secondary launches expand and focus the running instance.
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let coord = app.state::<WindowCoordinator>();
-            let cfg_mgr = app.state::<ConfigManager>();
+            let (Some(coord), Some(cfg_mgr)) = (
+                app.try_state::<WindowCoordinator>(),
+                app.try_state::<ConfigManager>(),
+            ) else {
+                return;
+            };
             if let Err(err) = coord.expand_dock(app, &cfg_mgr) {
                 tracing::warn!(error = %err, "Failed to expand dock from single-instance activation");
             }
@@ -36,8 +40,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        let coord = app.state::<WindowCoordinator>();
-                        let cfg_mgr = app.state::<ConfigManager>();
+                        let (Some(coord), Some(cfg_mgr)) = (
+                            app.try_state::<WindowCoordinator>(),
+                            app.try_state::<ConfigManager>(),
+                        ) else {
+                            return;
+                        };
                         if let Err(err) = coord.toggle_dock(app, &cfg_mgr) {
                             tracing::warn!(error = %err, "Failed to toggle dock via global hotkey");
                         }
@@ -92,6 +100,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let coord_ref = app.state::<WindowCoordinator>();
             let cfg_ref = app.state::<ConfigManager>();
             coord_ref.apply_startup_collapsed(app.handle(), &cfg_ref)?;
+
+            if cfg_ref.snapshot().start_with_windows {
+                if let Err(err) = crate::win_shell::set_start_with_windows(true) {
+                    tracing::warn!(error = %err, "Failed to reconcile Windows startup Run key");
+                }
+            }
+
+            let cache_dir_for_prune = paths.icon_cache_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::win_shell::prune_icon_cache(
+                    &cache_dir_for_prune,
+                    crate::win_shell::DEFAULT_MAX_CACHED_ICONS,
+                );
+            });
 
             if load_report.created_default {
                 spawn_first_run_discovery(app.handle().clone());
@@ -178,6 +200,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::reset_to_defaults,
             commands::dismiss_missing_items,
             commands::update_settings,
+            commands::set_hotkey_suspended,
             commands::pick_executable_file,
             commands::pick_icon_file,
             commands::pin_dropped_files,
@@ -224,11 +247,12 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                         DockEdge::Left => DockEdge::Right,
                         DockEdge::Right => DockEdge::Left,
                     };
-                    Ok(cfg.edge)
+                    Ok((cfg.edge, cfg.clone()))
                 });
                 match res {
-                    Ok(new_edge) => {
+                    Ok((new_edge, updated_cfg)) => {
                         coord.update_tray_edge_label(new_edge);
+                        let _ = app.emit(EVENT_CONFIG_UPDATED, &updated_cfg);
                         if let Err(err) = coord.reapply_current_layout(app, &cfg_mgr) {
                             tracing::warn!(error = %err, "Failed to reapply layout after edge switch");
                         }

@@ -23,6 +23,7 @@ import type {
 
 interface SettingsModalProps {
   isOpen: boolean;
+  dockExpanded?: boolean;
   config: DockConfig;
   monitors: MonitorDescriptor[];
   hotkeyWarning: string | null;
@@ -40,6 +41,7 @@ interface SettingsModalProps {
 
 export function SettingsModal({
   isOpen,
+  dockExpanded = true,
   config,
   monitors,
   hotkeyWarning,
@@ -80,6 +82,14 @@ export function SettingsModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const prevIsOpenRef = useRef(false);
+  const hotkeyInputRef = useRef<HTMLInputElement>(null);
+
+  const savedMonitorDisconnected = useMemo(
+    () =>
+      monitorName !== "" &&
+      !liveMonitors.some((m) => m.name === monitorName),
+    [monitorName, liveMonitors],
+  );
 
   const missingItems = useMemo(() => {
     if (missingIds.length === 0) return [];
@@ -117,8 +127,47 @@ export function SettingsModal({
   }, [isOpen]);
 
   useEffect(() => {
-    onRecordingChange?.(isOpen && recordingHotkey);
-  }, [isOpen, recordingHotkey, onRecordingChange]);
+    const active = isOpen && dockExpanded && recordingHotkey;
+    onRecordingChange?.(active);
+    return () => {
+      onRecordingChange?.(false);
+    };
+  }, [isOpen, dockExpanded, recordingHotkey, onRecordingChange]);
+
+  useEffect(() => {
+    if (!dockExpanded && recordingHotkey) {
+      setRecordingHotkey(false);
+    }
+  }, [dockExpanded, recordingHotkey]);
+
+  useEffect(() => {
+    if (!isOpen || !dockExpanded || !recordingHotkey) {
+      return undefined;
+    }
+
+    hotkeyInputRef.current?.focus();
+    void ipc.setHotkeySuspended(true).catch(() => {});
+
+    const onRecordKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" || e.code === "Escape") {
+        setRecordingHotkey(false);
+        return;
+      }
+      const combo = formatHotkeyEvent(e);
+      if (combo) {
+        setGlobalHotkey(combo);
+        setRecordingHotkey(false);
+      }
+    };
+
+    window.addEventListener("keydown", onRecordKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onRecordKeyDown, true);
+      void ipc.setHotkeySuspended(false).catch(() => {});
+    };
+  }, [isOpen, dockExpanded, recordingHotkey]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -143,6 +192,9 @@ export function SettingsModal({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (recordingHotkey) {
+      setRecordingHotkey(false);
+    }
     const cleanedHotkey = globalHotkey.trim();
     if (!cleanedHotkey) {
       setErrorMsg("Global hotkey cannot be empty.");
@@ -280,6 +332,11 @@ export function SettingsModal({
               className="w-full px-2.5 py-2 rounded-md bg-harbor-rail border border-white/[0.06] text-[12.5px] text-harbor-textPrimary focus:outline-none focus:border-harbor-blurple"
             >
               <option value="">Primary Display (Auto)</option>
+              {savedMonitorDisconnected && (
+                <option value={monitorName}>
+                  {monitorName} (Disconnected)
+                </option>
+              )}
               {liveMonitors.map((m) => (
                 <option key={m.name} value={m.name}>
                   {m.label}
@@ -357,26 +414,13 @@ export function SettingsModal({
             </label>
             <div className="flex items-center gap-1.5">
               <input
+                ref={hotkeyInputRef}
                 id="settings-hotkey"
                 type="text"
                 value={recordingHotkey ? "Press key combo..." : globalHotkey}
                 readOnly={recordingHotkey}
                 onChange={(e) => {
                   if (!recordingHotkey) setGlobalHotkey(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (!recordingHotkey) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (e.key === "Escape" || e.code === "Escape") {
-                    setRecordingHotkey(false);
-                    return;
-                  }
-                  const combo = formatHotkeyEvent(e);
-                  if (combo) {
-                    setGlobalHotkey(combo);
-                    setRecordingHotkey(false);
-                  }
                 }}
                 className={`flex-1 min-w-0 px-2.5 py-2 rounded-md bg-harbor-rail border text-[12.5px] focus:outline-none ${
                   recordingHotkey

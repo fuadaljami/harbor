@@ -389,6 +389,7 @@ export function createMockIpc(): HarborIpc {
         hotkey_warning: hotkeyWarning,
       };
     },
+    setHotkeySuspended: async () => {},
     pickExecutableFile: async () => "C:\\Windows\\System32\\notepad.exe",
     pickIconFile: async () => null,
     pinDroppedFiles: async (paths, category) => {

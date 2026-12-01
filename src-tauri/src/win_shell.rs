@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -7,11 +7,11 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::imageops::FilterType;
-use image::{ImageFormat, RgbaImage};
-use parking_lot::RwLock;
+use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use windows::core::{HRESULT, PCWSTR, PWSTR};
@@ -46,8 +46,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetAncestor, GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
     GetWindowRect, GetWindowThreadProcessId, MessageBoxW, SetWindowPos, GA_ROOTOWNER, HICON,
-    ICONINFO, MB_ICONERROR, MB_OK, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOWNORMAL,
+    ICONINFO, MB_ICONERROR, MB_OK, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWNORMAL,
 };
 
 use crate::config::AppPaths;
@@ -58,6 +58,13 @@ const ICON_SIZE_PX: i32 = 64;
 const ICON_TIMEOUT_SECS: u64 = 3;
 const ICON_CHANNEL_CAPACITY: usize = 64;
 const LAUNCH_CHANNEL_CAPACITY: usize = 16;
+const MAX_CUSTOM_PNG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CUSTOM_PNG_DIM: u32 = 2048;
+const MAX_CUSTOM_PNG_ALLOC: u64 = 36 * 1024 * 1024;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+const MIN_NEGATIVE_CACHE_EXEC_WINDOW: Duration = Duration::from_millis(1500);
+const ICON_PRUNE_MIN_AGE: Duration = Duration::from_secs(60);
+const MAX_CACHED_ICONS: usize = 512;
 const HRESULT_ERROR_CANCELLED: HRESULT = HRESULT::from_win32(1223);
 const STARTUP_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_VALUE_NAME: &str = "Harbor";
@@ -87,6 +94,7 @@ enum IconShellJob {
     ExtractIcon {
         source_path: String,
         icon_cache_dir: PathBuf,
+        started_at: Arc<Mutex<Option<Instant>>>,
         reply: oneshot::Sender<AppResult<Option<String>>>,
     },
     ResolveLnk {
@@ -267,7 +275,7 @@ impl Drop for CoTaskMemPwstr {
 pub struct WinShell {
     icon_tx: mpsc::Sender<IconShellJob>,
     launch_tx: mpsc::Sender<LaunchJob>,
-    negative_cache: Arc<RwLock<HashSet<String>>>,
+    negative_cache: Arc<RwLock<HashMap<String, Instant>>>,
 }
 
 impl WinShell {
@@ -295,11 +303,13 @@ impl WinShell {
                         IconShellJob::ExtractIcon {
                             source_path,
                             icon_cache_dir,
+                            started_at,
                             reply,
                         } => {
                             if reply.is_closed() {
                                 continue;
                             }
+                            *started_at.lock() = Some(Instant::now());
                             let res = extract_and_cache_icon_sync(&source_path, &icon_cache_dir);
                             let _ = reply.send(res);
                         }
@@ -377,11 +387,44 @@ impl WinShell {
         Ok(Self {
             icon_tx,
             launch_tx,
-            negative_cache: Arc::new(RwLock::new(HashSet::new())),
+            negative_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
-    /// Extracts and PNG-caches an icon for `source_path` with a 3-second timeout and session negative cache.
+    fn is_negative_cached(&self, key: &str) -> bool {
+        {
+            let cache = self.negative_cache.read();
+            let Some(inserted_at) = cache.get(key) else {
+                return false;
+            };
+            if inserted_at.elapsed() < NEGATIVE_CACHE_TTL {
+                return true;
+            }
+        }
+        let mut cache = self.negative_cache.write();
+        if let Entry::Occupied(entry) = cache.entry(key.to_owned()) {
+            if entry.get().elapsed() < NEGATIVE_CACHE_TTL {
+                return true;
+            }
+            entry.remove();
+        }
+        false
+    }
+
+    /// Removes a specific path from the negative icon timeout cache.
+    pub fn invalidate_negative_cache_key(&self, path: &str) {
+        let key = normalize_path_key(path);
+        if !key.is_empty() {
+            self.negative_cache.write().remove(&key);
+        }
+    }
+
+    /// Clears the session negative icon timeout cache (e.g., on manual system rescan).
+    pub fn clear_negative_cache(&self) {
+        self.negative_cache.write().clear();
+    }
+
+    /// Extracts and PNG-caches an icon for `source_path` with a 3-second timeout and TTL negative cache.
     pub async fn extract_icon_cached(
         &self,
         source_path: &str,
@@ -398,7 +441,7 @@ impl WinShell {
         }
 
         let neg_key = normalize_path_key(trimmed);
-        if self.negative_cache.read().contains(&neg_key) {
+        if self.is_negative_cached(&neg_key) {
             return Ok(None);
         }
 
@@ -406,10 +449,12 @@ impl WinShell {
             return Ok(None);
         }
 
+        let started_at = Arc::new(Mutex::new(None));
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = IconShellJob::ExtractIcon {
             source_path: trimmed.to_owned(),
             icon_cache_dir: icon_cache_dir.to_path_buf(),
+            started_at: Arc::clone(&started_at),
             reply: reply_tx,
         };
 
@@ -424,7 +469,7 @@ impl WinShell {
 
         match tokio::time::timeout(Duration::from_secs(ICON_TIMEOUT_SECS), fut).await {
             Ok(Ok(result)) => {
-                if self.negative_cache.read().contains(&neg_key) {
+                if self.negative_cache.read().contains_key(&neg_key) {
                     self.negative_cache.write().remove(&neg_key);
                 }
                 Ok(result)
@@ -438,11 +483,21 @@ impl WinShell {
                 Ok(None)
             }
             Err(_) => {
-                tracing::warn!(
-                    path = %trimmed,
-                    "Icon extraction timed out after {ICON_TIMEOUT_SECS}s; negative-caching path"
-                );
-                self.negative_cache.write().insert(neg_key);
+                let ran_for = started_at.lock().map(|t| t.elapsed());
+                if ran_for.is_some_and(|elapsed| elapsed >= MIN_NEGATIVE_CACHE_EXEC_WINDOW) {
+                    tracing::warn!(
+                        path = %trimmed,
+                        "Icon extraction timed out after {ICON_TIMEOUT_SECS}s; negative-caching path for {}s",
+                        NEGATIVE_CACHE_TTL.as_secs()
+                    );
+                    self.negative_cache.write().insert(neg_key, Instant::now());
+                } else {
+                    tracing::warn!(
+                        path = %trimmed,
+                        "Icon extraction timed out before running {}ms on STA worker; skipping negative cache",
+                        MIN_NEGATIVE_CACHE_EXEC_WINDOW.as_millis()
+                    );
+                }
                 Ok(None)
             }
         }
@@ -683,6 +738,110 @@ pub fn bgra_premultiplied_to_straight_rgba(bgra: &[u8]) -> AppResult<Vec<u8>> {
     Ok(rgba)
 }
 
+/// Converts straight (non-premultiplied) BGRA pixels to straight RGBA pixels.
+pub fn bgra_straight_to_rgba(bgra: &[u8]) -> AppResult<Vec<u8>> {
+    if !bgra.len().is_multiple_of(4) {
+        return Err(AppError::Shell(format!(
+            "BGRA pixel buffer length {} is not divisible by 4",
+            bgra.len()
+        )));
+    }
+    let (pixels, _) = bgra.as_chunks::<4>();
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for px in pixels {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    Ok(rgba)
+}
+
+/// Converts an `HICON` color BGRA buffer (with optional 1-bit-expanded `hbmMask` BGRA) into RGBA.
+///
+/// 32-bpp `HICON` bitmaps use straight alpha and are reordered without un-premultiplying.
+/// Legacy 24-bit/8-bit `HICON`s return all-zero alpha and rely on `hbmMask` (white = transparent).
+pub fn apply_hicon_mask_to_bgra(
+    color_bgra: &[u8],
+    mask_bgra: Option<&[u8]>,
+) -> AppResult<Vec<u8>> {
+    if !color_bgra.len().is_multiple_of(4) {
+        return Err(AppError::Shell(format!(
+            "BGRA pixel buffer length {} is not divisible by 4",
+            color_bgra.len()
+        )));
+    }
+    let (pixels, _) = color_bgra.as_chunks::<4>();
+    let has_alpha = pixels.iter().any(|px| px[3] != 0);
+    if has_alpha {
+        return bgra_straight_to_rgba(color_bgra);
+    }
+
+    if let Some(mask) = mask_bgra.filter(|m| m.len() == color_bgra.len()) {
+        let (mask_pixels, _) = mask.as_chunks::<4>();
+        let mut rgba = Vec::with_capacity(color_bgra.len());
+        for (px, m) in pixels.iter().zip(mask_pixels.iter()) {
+            let is_transparent = m[0] != 0 || m[1] != 0 || m[2] != 0;
+            if is_transparent {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        return Ok(rgba);
+    }
+
+    let any_rgb_nonzero = pixels.iter().any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+    let mut rgba = Vec::with_capacity(color_bgra.len());
+    for px in pixels {
+        let alpha = if any_rgb_nonzero { 255 } else { 0 };
+        rgba.extend_from_slice(&[px[2], px[1], px[0], alpha]);
+    }
+    Ok(rgba)
+}
+
+/// Prunes cached PNG icon files beyond `max_files`, removing oldest-modified entries first.
+pub fn prune_icon_cache(icon_cache_dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(icon_cache_dir) else {
+        return;
+    };
+    let mut cached: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_png = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if !is_png {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+
+    if cached.len() <= max_files {
+        return;
+    }
+
+    let now = std::time::SystemTime::now();
+    cached.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (modified, old_path) in cached.into_iter().skip(max_files) {
+        let is_recent = match now.duration_since(modified) {
+            Ok(age) => age < ICON_PRUNE_MIN_AGE,
+            Err(_) => true,
+        };
+        if is_recent {
+            continue;
+        }
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+/// Default icon cache retention cap.
+pub const DEFAULT_MAX_CACHED_ICONS: usize = MAX_CACHED_ICONS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VirtualIconTarget {
     Settings,
@@ -691,13 +850,28 @@ enum VirtualIconTarget {
 
 fn classify_virtual_icon_target(raw: &str) -> Option<VirtualIconTarget> {
     let trimmed = raw.trim().trim_matches('"').trim();
-    if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("ms-settings:") {
+    if trimmed
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ms-settings:"))
+    {
         return Some(VirtualIconTarget::Settings);
     }
     if trimmed.eq_ignore_ascii_case("shell:RecycleBinFolder") {
         return Some(VirtualIconTarget::RecycleBin);
     }
     None
+}
+
+/// Resolves a path relative to `%SystemRoot%` (falling back to `C:\Windows`).
+#[must_use]
+pub fn system_executable_path(relative_to_system_root: &str) -> String {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    system_root
+        .join(relative_to_system_root)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn resolve_windows_settings_icon_path() -> Option<PathBuf> {
@@ -806,9 +980,7 @@ fn extract_and_cache_icon_sync(
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
 
     if is_png {
-        let bytes = std::fs::read(&canonical)?;
-        let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
-            .map_err(|err| AppError::Shell(format!("Invalid custom PNG icon: {err}")))?;
+        let decoded = decode_bounded_png(&canonical, file_size)?;
         let rgba_img = if decoded.width() > 128 || decoded.height() > 128 {
             decoded
                 .resize(ICON_SIZE_PX as u32, ICON_SIZE_PX as u32, FilterType::Triangle)
@@ -856,6 +1028,31 @@ fn extract_and_cache_icon_sync(
 
     write_rgba_png_atomic(&cache_file, &img)?;
     Ok(Some(cache_file.to_string_lossy().into_owned()))
+}
+
+fn decode_bounded_png(path: &Path, file_size: u64) -> AppResult<image::DynamicImage> {
+    if file_size > MAX_CUSTOM_PNG_BYTES {
+        return Err(AppError::Shell(format!(
+            "Custom PNG icon exceeds maximum allowed size ({file_size} > {MAX_CUSTOM_PNG_BYTES} bytes)"
+        )));
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.len() as u64 > MAX_CUSTOM_PNG_BYTES {
+        return Err(AppError::Shell(format!(
+            "Custom PNG icon exceeds maximum allowed size ({} > {MAX_CUSTOM_PNG_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CUSTOM_PNG_DIM);
+    limits.max_image_height = Some(MAX_CUSTOM_PNG_DIM);
+    limits.max_alloc = Some(MAX_CUSTOM_PNG_ALLOC);
+
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(&bytes), ImageFormat::Png);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|err| AppError::Shell(format!("Invalid custom PNG icon: {err}")))
 }
 
 /// Computes a deterministic SHA-256 cache key from canonical path, size, and mtime.
@@ -926,7 +1123,11 @@ fn extract_via_image_factory(wide_path: &[u16]) -> AppResult<Option<(u32, u32, V
     if !hbmp.is_valid() {
         return Ok(None);
     }
-    extract_hbitmap_rgba(hbmp.as_raw())
+    let Some((width, height, bgra)) = extract_hbitmap_bgra_raw(hbmp.as_raw())? else {
+        return Ok(None);
+    };
+    let rgba = bgra_premultiplied_to_straight_rgba(&bgra)?;
+    Ok(Some((width, height, rgba)))
 }
 
 fn extract_via_shgetfileinfo(wide_path: &[u16]) -> AppResult<Option<(u32, u32, Vec<u8>)>> {
@@ -971,16 +1172,31 @@ fn extract_hicon_rgba(hicon: OwnedHicon) -> AppResult<Option<(u32, u32, Vec<u8>)
 
     // Immediately wrap BOTH GDI bitmaps in RAII guards so neither leaks on any branch.
     let color_bmp = OwnedHbitmap::new(icon_info.hbmColor);
-    let _mask_bmp = OwnedHbitmap::new(icon_info.hbmMask);
+    let mask_bmp = OwnedHbitmap::new(icon_info.hbmMask);
 
     if !color_bmp.is_valid() {
         return Ok(None);
     }
 
-    extract_hbitmap_rgba(color_bmp.as_raw())
+    let Some((width, height, color_bgra)) = extract_hbitmap_bgra_raw(color_bmp.as_raw())? else {
+        return Ok(None);
+    };
+
+    let all_alpha_zero = color_bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+    let mask_bgra = if all_alpha_zero && mask_bmp.is_valid() {
+        match extract_hbitmap_bgra_raw(mask_bmp.as_raw()) {
+            Ok(Some((mw, mh, bytes))) if mw == width && mh == height => Some(bytes),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let rgba = apply_hicon_mask_to_bgra(&color_bgra, mask_bgra.as_deref())?;
+    Ok(Some((width, height, rgba)))
 }
 
-fn extract_hbitmap_rgba(hbitmap: HBITMAP) -> AppResult<Option<(u32, u32, Vec<u8>)>> {
+fn extract_hbitmap_bgra_raw(hbitmap: HBITMAP) -> AppResult<Option<(u32, u32, Vec<u8>)>> {
     let mut bmp = BITMAP::default();
     // SAFETY: `bmp` has exact `size_of::<BITMAP>()` bytes reserved on stack for `GetObjectW`.
     let obj_bytes = unsafe {
@@ -1037,8 +1253,7 @@ fn extract_hbitmap_rgba(hbitmap: HBITMAP) -> AppResult<Option<(u32, u32, Vec<u8>
         return Err(AppError::Shell("GetDIBits failed to read icon pixels".to_owned()));
     }
 
-    let rgba = bgra_premultiplied_to_straight_rgba(&bgra)?;
-    Ok(Some((width, height, rgba)))
+    Ok(Some((width, height, bgra)))
 }
 
 fn resolve_lnk_sync(lnk_path: &Path) -> AppResult<Option<ResolvedLnk>> {
@@ -1131,21 +1346,27 @@ fn resolve_launch_working_dir(target: &str, working_dir: Option<&str>) -> Option
     None
 }
 
-fn resolve_launch_command<'a>(target: &'a str, arguments: &'a str) -> (&'a str, String) {
+fn resolve_launch_command(target: &str, arguments: &str) -> AppResult<(String, String, bool)> {
     let trimmed_target = target.trim();
     let trimmed_args = arguments.trim();
     if trimmed_target
         .get(..6)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:"))
     {
+        if trimmed_target.chars().any(|c| c.is_control() || c == '"') {
+            return Err(AppError::InvalidInput(
+                "Invalid characters in shell URI target".to_owned(),
+            ));
+        }
+        let quoted_target = format!("\"{trimmed_target}\"");
         let combined_args = if trimmed_args.is_empty() {
-            trimmed_target.to_owned()
+            quoted_target
         } else {
-            format!("{trimmed_target} {trimmed_args}")
+            format!("{quoted_target} {trimmed_args}")
         };
-        return ("explorer.exe", combined_args);
+        return Ok((system_executable_path("explorer.exe"), combined_args, true));
     }
-    (trimmed_target, trimmed_args.to_owned())
+    Ok((trimmed_target.to_owned(), trimmed_args.to_owned(), false))
 }
 
 fn launch_target_sync(
@@ -1154,23 +1375,28 @@ fn launch_target_sync(
     working_dir: Option<&str>,
     run_as_admin: bool,
 ) -> AppResult<()> {
-    let (effective_target, effective_args) = resolve_launch_command(target, arguments);
+    let (effective_target, effective_args, ignore_working_dir) =
+        resolve_launch_command(target, arguments)?;
     let verb_wide = if run_as_admin {
         Some(to_wide_null("runas"))
     } else {
         None
     };
-    let file_wide = to_wide_null(effective_target);
+    let file_wide = to_wide_null(&effective_target);
     let params_wide = if effective_args.is_empty() {
         None
     } else {
         Some(to_wide_null(&effective_args))
     };
 
-    let working_dir_wide = resolve_launch_working_dir(effective_target, working_dir)
-        .map(|p| to_wide_null(&p.to_string_lossy()));
+    let working_dir_wide = if ignore_working_dir {
+        None
+    } else {
+        resolve_launch_working_dir(&effective_target, working_dir)
+            .map(|p| to_wide_null(&p.to_string_lossy()))
+    };
 
-    let f_mask = if is_non_file_uri(effective_target) {
+    let f_mask = if is_non_file_uri(&effective_target) {
         SEE_MASK_FLAG_NO_UI
     } else {
         SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC
@@ -1213,7 +1439,8 @@ fn open_file_location_sync(target: &str) -> AppResult<()> {
             &std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
         );
         let select_arg = format!("/select,\"{}\"", canonical.to_string_lossy());
-        return launch_target_sync("explorer.exe", &select_arg, None, false);
+        let explorer = system_executable_path("explorer.exe");
+        return launch_target_sync(&explorer, &select_arg, None, false);
     }
     if path.is_dir() {
         return launch_target_sync(&path.to_string_lossy(), "", None, false);
@@ -1280,8 +1507,8 @@ pub fn is_primary_mouse_button_down() -> bool {
     (state as u16 & 0x8000) != 0
 }
 
-/// Moves a window without resizing, activating, or blocking the calling thread.
-pub fn move_window_no_resize_async(hwnd_raw: isize, x: i32, y: i32) -> AppResult<()> {
+/// Moves a window synchronously on the window-owning thread without resizing or activating.
+pub fn move_window_no_resize(hwnd_raw: isize, x: i32, y: i32) -> AppResult<()> {
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     // SAFETY: `hwnd` refers to the app's own live `HWND` and flags avoid sizing/activation.
     unsafe {
@@ -1292,7 +1519,35 @@ pub fn move_window_no_resize_async(hwnd_raw: isize, x: i32, y: i32) -> AppResult
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .map_err(|err| AppError::Window(format!("SetWindowPos failed: {err}")))
+}
+
+/// Atomically repositions and resizes a window in physical pixels via a single `SetWindowPos` call.
+pub fn set_window_bounds_phys(
+    hwnd_raw: isize,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> AppResult<()> {
+    let w = i32::try_from(width)
+        .map_err(|_| AppError::Window("Window width exceeds Win32 i32 limit".to_owned()))?;
+    let h = i32::try_from(height)
+        .map_err(|_| AppError::Window("Window height exceeds Win32 i32 limit".to_owned()))?;
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    // SAFETY: `hwnd` refers to the app's own live `HWND` and sets exact position and size atomically.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         )
     }
     .map_err(|err| AppError::Window(format!("SetWindowPos failed: {err}")))
@@ -1767,23 +2022,30 @@ mod tests {
     }
 
     #[test]
-    fn resolve_launch_command_routes_shell_uris_through_explorer() {
+    fn resolve_launch_command_routes_shell_uris_through_explorer() -> AppResult<()> {
+        let explorer = system_executable_path("explorer.exe");
         assert_eq!(
-            resolve_launch_command("shell:RecycleBinFolder", ""),
-            ("explorer.exe", "shell:RecycleBinFolder".to_owned())
+            resolve_launch_command("shell:RecycleBinFolder", "")?,
+            (explorer.clone(), "\"shell:RecycleBinFolder\"".to_owned(), true)
         );
         assert_eq!(
-            resolve_launch_command("SHELL:AppsFolder", "--flag"),
-            ("explorer.exe", "SHELL:AppsFolder --flag".to_owned())
+            resolve_launch_command("SHELL:AppsFolder", "--flag")?,
+            (explorer, "\"SHELL:AppsFolder\" --flag".to_owned(), true)
+        );
+        assert!(resolve_launch_command("shell:AppsFolder\"calc.exe", "").is_err());
+        assert_eq!(
+            resolve_launch_command("ms-settings:", "")?,
+            ("ms-settings:".to_owned(), String::new(), false)
         );
         assert_eq!(
-            resolve_launch_command("ms-settings:", ""),
-            ("ms-settings:", String::new())
+            resolve_launch_command(r"C:\Windows\System32\notepad.exe", r"C:\test.txt")?,
+            (
+                r"C:\Windows\System32\notepad.exe".to_owned(),
+                r"C:\test.txt".to_owned(),
+                false
+            )
         );
-        assert_eq!(
-            resolve_launch_command(r"C:\Windows\System32\notepad.exe", r"C:\test.txt"),
-            (r"C:\Windows\System32\notepad.exe", r"C:\test.txt".to_owned())
-        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1819,6 +2081,96 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_cache);
+        Ok(())
+    }
+
+    #[test]
+    fn classify_virtual_icon_target_handles_multibyte_utf8_paths() {
+        assert_eq!(
+            classify_virtual_icon_target(r"C:\Users\Joé\app.exe"),
+            None
+        );
+        assert_eq!(
+            classify_virtual_icon_target(r"C:\Apps\日本語\tool.exe"),
+            None
+        );
+        assert_eq!(
+            classify_virtual_icon_target("MS-SETTINGS:display"),
+            Some(VirtualIconTarget::Settings)
+        );
+        assert_eq!(
+            classify_virtual_icon_target("shell:RecycleBinFolder"),
+            Some(VirtualIconTarget::RecycleBin)
+        );
+    }
+
+    #[test]
+    fn decode_bounded_png_rejects_oversized_files_and_dimensions() -> AppResult<()> {
+        let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "harbor_png_bounds_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&root)?;
+
+        // Rejects oversized file metadata without reading.
+        let dummy = root.join("huge.png");
+        std::fs::write(&dummy, b"small")?;
+        assert!(decode_bounded_png(&dummy, MAX_CUSTOM_PNG_BYTES + 1).is_err());
+
+        // Rejects PNG whose dimensions exceed MAX_CUSTOM_PNG_DIM.
+        let wide_png = root.join("wide.png");
+        let mut img = RgbaImage::new(MAX_CUSTOM_PNG_DIM + 1, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        img.save_with_format(&wide_png, ImageFormat::Png)
+            .map_err(|e| AppError::Shell(e.to_string()))?;
+        let wide_size = std::fs::metadata(&wide_png)?.len();
+        assert!(decode_bounded_png(&wide_png, wide_size).is_err());
+
+        // Accepts valid 16-bit RGBA PNG at max dimension (2048x2048 = 32 MiB <= 36 MiB limit).
+        let rgba16_png = root.join("max_rgba16.png");
+        let mut img16 =
+            image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(MAX_CUSTOM_PNG_DIM, MAX_CUSTOM_PNG_DIM);
+        img16.put_pixel(0, 0, image::Rgba([65535, 0, 0, 65535]));
+        img16
+            .save_with_format(&rgba16_png, ImageFormat::Png)
+            .map_err(|e| AppError::Shell(e.to_string()))?;
+        let rgba16_size = std::fs::metadata(&rgba16_png)?.len();
+        let decoded16 = decode_bounded_png(&rgba16_png, rgba16_size)?;
+        assert_eq!(decoded16.width(), MAX_CUSTOM_PNG_DIM);
+        assert_eq!(decoded16.height(), MAX_CUSTOM_PNG_DIM);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_hicon_mask_preserves_32bpp_straight_alpha_and_legacy_masks() -> AppResult<()> {
+        // 32-bpp HICON already has straight alpha -> must NOT be un-premultiplied again.
+        let straight_bgra = vec![25, 50, 100, 128];
+        assert_eq!(bgra_straight_to_rgba(&straight_bgra)?, vec![100, 50, 25, 128]);
+        assert_eq!(
+            apply_hicon_mask_to_bgra(&straight_bgra, None)?,
+            vec![100, 50, 25, 128]
+        );
+
+        // Legacy 24-bit icon (all-zero alpha) with AND mask: white mask pixel => transparent, black => opaque.
+        let legacy_color = vec![
+            10, 20, 30, 0, // background pixel
+            40, 50, 60, 0, // foreground pixel
+        ];
+        let legacy_mask = vec![
+            255, 255, 255, 0, // mask = 1 (transparent)
+            0, 0, 0, 0, // mask = 0 (opaque)
+        ];
+        assert_eq!(
+            apply_hicon_mask_to_bgra(&legacy_color, Some(&legacy_mask))?,
+            vec![
+                0, 0, 0, 0, //
+                60, 50, 40, 255, //
+            ]
+        );
         Ok(())
     }
 }

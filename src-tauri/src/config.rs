@@ -7,8 +7,8 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    build_dismissal_key, normalize_path_key, DockConfig, DockItem, CURRENT_SCHEMA_VERSION,
-    DEFAULT_GLOBAL_HOTKEY,
+    build_dismissal_key, build_path_dismissal_key, normalize_dismissal_key, normalize_path_key,
+    DockConfig, DockItem, ItemSource, CURRENT_SCHEMA_VERSION, DEFAULT_GLOBAL_HOTKEY,
 };
 
 const PORTABLE_FLAG_FILE: &str = "portable.flag";
@@ -128,6 +128,12 @@ impl ConfigManager {
         self.state.read().clone()
     }
 
+    /// Reads `auto_collapse_on_blur` without cloning the full `DockConfig`.
+    #[must_use]
+    pub fn auto_collapse_on_blur(&self) -> bool {
+        self.state.read().auto_collapse_on_blur
+    }
+
     /// Applies an in-memory mutation to a clone and publishes the updated config to live state
     /// only after `save_config_atomic` succeeds.
     pub fn update_and_save<F, R>(&self, mutator: F) -> AppResult<R>
@@ -163,8 +169,16 @@ impl ConfigManager {
         self.update_and_save(|cfg| {
             let item_key = item.dismissal_key();
             let path_key = normalize_path_key(&item.path);
-            cfg.dismissed
-                .retain(|k| k != &item_key && k != &path_key);
+            let path_args_key = build_path_dismissal_key(&path_key, &item.arguments);
+            cfg.dismissed.retain(|k| {
+                if item.source == ItemSource::Steam {
+                    k != &item_key && k != &path_key
+                } else if k.contains('\0') {
+                    k != &item_key && k != &path_args_key
+                } else {
+                    k != &path_key
+                }
+            });
             cfg.items.push(item);
             Ok(cfg.clone())
         })
@@ -183,14 +197,27 @@ impl ConfigManager {
     #[must_use]
     pub fn is_dismissed(&self, candidate: &DockItem) -> bool {
         let cfg = self.state.read();
-        is_key_dismissed(
-            &cfg.dismissed,
-            &candidate.dismissal_key(),
-            &build_dismissal_key(
+        let primary = candidate.dismissal_key();
+        if candidate.source == ItemSource::Steam {
+            let secondary = build_dismissal_key(
                 candidate.source,
                 candidate.steam_app_id.as_deref(),
                 &candidate.path,
-            ),
+            );
+            return is_key_dismissed(&cfg.dismissed, &primary, &secondary);
+        }
+
+        let norm_path = normalize_path_key(&candidate.path);
+        let path_dismissal = build_path_dismissal_key(&norm_path, &candidate.arguments);
+        let icon_norm = candidate
+            .icon_source_path
+            .as_deref()
+            .map(normalize_path_key)
+            .unwrap_or_default();
+        is_non_steam_dismissed(
+            &cfg.dismissed,
+            &[primary.as_str(), path_dismissal.as_str()],
+            &[norm_path.as_str(), icon_norm.as_str()],
         )
     }
 }
@@ -201,6 +228,23 @@ pub fn is_key_dismissed(dismissed: &[String], primary_key: &str, secondary_key: 
     dismissed
         .iter()
         .any(|entry| entry == primary_key || (!secondary_key.is_empty() && entry == secondary_key))
+}
+
+/// Matches `\0`-delimited dismissal keys strictly against `exact_keys` and legacy plain-path
+/// entries (without `\0`) against `legacy_path_keys`.
+#[must_use]
+pub fn is_non_steam_dismissed(
+    dismissed: &[String],
+    exact_keys: &[&str],
+    legacy_path_keys: &[&str],
+) -> bool {
+    dismissed.iter().any(|entry| {
+        if entry.contains('\0') {
+            exact_keys.iter().any(|k| !k.is_empty() && entry == k)
+        } else {
+            legacy_path_keys.iter().any(|k| !k.is_empty() && entry == k)
+        }
+    })
 }
 
 /// Loads `config.json`, renaming invalid/corrupt JSON to `config.json.corrupt.<ts>`
@@ -293,7 +337,7 @@ fn sanitize_config(cfg: &mut DockConfig) {
         cfg.top_position = 120.0;
     }
     for key in &mut cfg.dismissed {
-        *key = normalize_path_key(key);
+        *key = normalize_dismissal_key(key);
     }
     cfg.dismissed.retain(|k| !k.is_empty());
 }
