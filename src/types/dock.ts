@@ -8,6 +8,7 @@ export interface DockItem {
   name: string;
   path: string;
   arguments: string;
+  working_dir?: string | null;
   description: string;
   category: Category;
   custom_icon_path: string | null;
@@ -85,6 +86,11 @@ export interface DropPinResult {
   config: DockConfig;
 }
 
+export interface LaunchItemResult {
+  config: DockConfig;
+  warning: string | null;
+}
+
 export interface NewItemInput {
   name: string;
   path: string;
@@ -142,7 +148,7 @@ export interface HarborIpc {
   setSelectedCategory(category: string): Promise<DockConfig>;
   startHandleDrag(): Promise<void>;
   endHandleDrag(): Promise<DragEndResult>;
-  launchItem(id: string, runAsAdmin?: boolean): Promise<DockConfig>;
+  launchItem(id: string, runAsAdmin?: boolean): Promise<LaunchItemResult>;
   launchSystemTool(tool: SystemToolKind): Promise<void>;
   openFileLocation(id: string): Promise<void>;
   getItemIcon(id: string): Promise<string | null>;

@@ -17,7 +17,13 @@ pub fn init_logging(logs_dir: &Path) -> AppResult<LogGuard> {
     std::fs::create_dir_all(logs_dir)?;
     prune_old_logs(logs_dir, MAX_RETAINED_LOGS);
 
-    let file_appender = tracing_appender::rolling::daily(logs_dir, "harbor.log");
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("harbor.log")
+        .build(logs_dir)
+        .map_err(|err| {
+            AppError::Config(format!("Failed to initialize log file appender: {err}"))
+        })?;
     let (non_blocking, worker_guard) = tracing_appender::non_blocking(file_appender);
 
     let filter = EnvFilter::try_from_default_env()

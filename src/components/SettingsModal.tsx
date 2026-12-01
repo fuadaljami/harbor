@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   HardDrive,
@@ -8,6 +8,7 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
+import { formatHotkeyEvent } from "../lib/hotkey";
 import { ipc, parseAppError } from "../lib/ipc";
 import type {
   DockConfig,
@@ -29,32 +30,6 @@ interface SettingsModalProps {
   onRescan: () => Promise<string[]>;
   onDismissMissing: (ids: string[]) => Promise<void>;
   onResetDefaults: () => Promise<void>;
-}
-
-function formatHotkeyEvent(e: React.KeyboardEvent<HTMLInputElement>): string | null {
-  const ignoredKeys = new Set(["Control", "Shift", "Alt", "Meta"]);
-  if (ignoredKeys.has(e.key)) {
-    return null;
-  }
-
-  const parts: string[] = [];
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-  if (e.metaKey) parts.push("Super");
-
-  if (parts.length === 0) {
-    return null;
-  }
-
-  let mainKey = e.key;
-  if (mainKey === " ") {
-    mainKey = "Space";
-  } else if (mainKey.length === 1) {
-    mainKey = mainKey.toUpperCase();
-  }
-  parts.push(mainKey);
-  return parts.join("+");
 }
 
 export function SettingsModal({
@@ -92,9 +67,13 @@ export function SettingsModal({
   const [confirmReset, setConfirmReset] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const prevIsOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    const wasOpen = prevIsOpenRef.current;
+    prevIsOpenRef.current = isOpen;
+    if (!isOpen || wasOpen) return;
+
     setEdge(config.edge);
     setMonitorName(config.monitor_name ?? "");
     setGlobalHotkey(config.global_hotkey);
@@ -113,7 +92,9 @@ export function SettingsModal({
       .listMonitors()
       .then((list) => setLiveMonitors(list))
       .catch(() => {});
-  }, [isOpen, config, monitors]);
+    // Intentionally initialize only on closed -> open transition so background config/monitors updates do not reset unsaved edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   useEffect(() => {
     onRecordingChange?.(isOpen && recordingHotkey);
@@ -314,7 +295,7 @@ export function SettingsModal({
                   if (!recordingHotkey) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  if (e.key === "Escape") {
+                  if (e.key === "Escape" || e.code === "Escape") {
                     setRecordingHotkey(false);
                     return;
                   }

@@ -21,7 +21,7 @@ interface ContextMenuProps {
   canMoveUp: boolean;
   canMoveDown: boolean;
   onClose: () => void;
-  onLaunch: (item: DockItem, runAsAdmin: boolean) => void;
+  onLaunch: (item: DockItem, runAsAdmin?: boolean) => void;
   onTogglePin: (item: DockItem) => void;
   onEdit: (item: DockItem) => void;
   onOpenLocation: (item: DockItem) => void;
@@ -124,7 +124,7 @@ export function ContextMenu({
         role="menuitem"
         onClick={() => {
           onClose();
-          onLaunch(item, false);
+          onLaunch(item);
         }}
         className="w-full px-2 py-1.5 rounded flex items-center gap-2 text-left text-harbor-textPrimary hover:bg-harbor-blurple hover:text-white transition-colors"
       >

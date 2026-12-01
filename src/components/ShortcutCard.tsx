@@ -11,7 +11,7 @@ interface ShortcutCardProps {
   isFocused: boolean;
   scrollRoot?: HTMLDivElement | null;
   onRequestIcon: (item: DockItem) => void;
-  onLaunch: (item: DockItem, runAsAdmin: boolean) => void;
+  onLaunch: (item: DockItem, runAsAdmin?: boolean) => void;
   onOpenContextMenu: (item: DockItem, x: number, y: number) => void;
   registerCardRef?: (id: string, el: HTMLDivElement | null) => void;
 }
@@ -141,7 +141,7 @@ export function ShortcutCard({
       data-shortcut-id={item.id}
       onClick={(e) => {
         if (isDragging) return;
-        onLaunch(item, e.ctrlKey);
+        onLaunch(item, e.ctrlKey ? true : undefined);
       }}
       onContextMenu={(e) => {
         e.preventDefault();

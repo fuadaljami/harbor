@@ -255,7 +255,7 @@ export function createMockIpc(): HarborIpc {
           listener({ epoch });
         }
       }
-      return clone(config);
+      return { config: clone(config), warning: null };
     },
     launchSystemTool: async () => {},
     openFileLocation: async () => {},

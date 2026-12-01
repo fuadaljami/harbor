@@ -37,7 +37,7 @@ interface ShortcutListProps {
   scrollContainerRef: RefObject<HTMLDivElement>;
   getIconUrl: (item: DockItem) => string | null;
   onRequestIcon: (item: DockItem) => void;
-  onLaunch: (item: DockItem, runAsAdmin: boolean) => void;
+  onLaunch: (item: DockItem, runAsAdmin?: boolean) => void;
   onOpenContextMenu: (item: DockItem, x: number, y: number) => void;
   onReorderGroup: (
     category: Category,
@@ -59,7 +59,7 @@ interface SortableSubgroupProps {
   scrollRoot: HTMLDivElement | null;
   getIconUrl: (item: DockItem) => string | null;
   onRequestIcon: (item: DockItem) => void;
-  onLaunch: (item: DockItem, runAsAdmin: boolean) => void;
+  onLaunch: (item: DockItem, runAsAdmin?: boolean) => void;
   onOpenContextMenu: (item: DockItem, x: number, y: number) => void;
   onReorderGroup: (
     category: Category,

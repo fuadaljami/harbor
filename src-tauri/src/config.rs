@@ -128,19 +128,18 @@ impl ConfigManager {
         self.state.read().clone()
     }
 
-    /// Applies an in-memory mutation and persists the resulting config atomically.
+    /// Applies an in-memory mutation to a clone and publishes the updated config to live state
+    /// only after `save_config_atomic` succeeds.
     pub fn update_and_save<F, R>(&self, mutator: F) -> AppResult<R>
     where
         F: FnOnce(&mut DockConfig) -> AppResult<R>,
     {
         let _save_guard = self.save_lock.lock();
-        let (result, snapshot) = {
-            let mut guard = self.state.write();
-            let res = mutator(&mut guard)?;
-            sanitize_config(&mut guard);
-            (res, guard.clone())
-        };
-        save_config_atomic(&self.paths.config_path, &snapshot)?;
+        let mut candidate = self.state.read().clone();
+        let result = mutator(&mut candidate)?;
+        sanitize_config(&mut candidate);
+        save_config_atomic(&self.paths.config_path, &candidate)?;
+        *self.state.write() = candidate;
         Ok(result)
     }
 
@@ -204,53 +203,53 @@ pub fn is_key_dismissed(dismissed: &[String], primary_key: &str, secondary_key: 
         .any(|entry| entry == primary_key || (!secondary_key.is_empty() && entry == secondary_key))
 }
 
-/// Loads `config.json`, renaming unreadable/invalid JSON to `config.json.corrupt.<ts>`.
+/// Loads `config.json`, renaming invalid/corrupt JSON to `config.json.corrupt.<ts>`
+/// while propagating transient I/O errors without modifying `config.json`.
 pub fn load_config_with_recovery(config_path: &Path) -> AppResult<(DockConfig, LoadReport)> {
-    if !config_path.exists() {
-        return Ok((
+    match std::fs::read_to_string(config_path) {
+        Ok(raw) => match parse_config_str(&raw) {
+            Ok(mut cfg) => {
+                sanitize_config(&mut cfg);
+                Ok((
+                    cfg,
+                    LoadReport {
+                        created_default: false,
+                        recovered_corrupt_path: None,
+                    },
+                ))
+            }
+            Err(err) => {
+                tracing::error!(
+                    path = %config_path.display(),
+                    error = %err,
+                    "Failed to parse config.json; backing up corrupt file and restoring defaults"
+                );
+                let backup_path = backup_corrupt_config(config_path)?;
+                Ok((
+                    DockConfig::default(),
+                    LoadReport {
+                        created_default: false,
+                        recovered_corrupt_path: Some(backup_path),
+                    },
+                ))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((
             DockConfig::default(),
             LoadReport {
                 created_default: true,
                 recovered_corrupt_path: None,
             },
-        ));
-    }
-
-    match read_and_parse_config(config_path) {
-        Ok(mut cfg) => {
-            sanitize_config(&mut cfg);
-            Ok((
-                cfg,
-                LoadReport {
-                    created_default: false,
-                    recovered_corrupt_path: None,
-                },
-            ))
-        }
-        Err(err) => {
-            tracing::error!(
-                path = %config_path.display(),
-                error = %err,
-                "Failed to parse config.json; backing up corrupt file and restoring defaults"
-            );
-            let backup_path = backup_corrupt_config(config_path)?;
-            Ok((
-                DockConfig::default(),
-                LoadReport {
-                    created_default: false,
-                    recovered_corrupt_path: Some(backup_path),
-                },
-            ))
-        }
+        )),
+        Err(err) => Err(AppError::Io(err)),
     }
 }
 
-fn read_and_parse_config(config_path: &Path) -> AppResult<DockConfig> {
-    let raw = std::fs::read_to_string(config_path)?;
+fn parse_config_str(raw: &str) -> AppResult<DockConfig> {
     if raw.trim().is_empty() {
         return Err(AppError::Config("config.json is empty".to_owned()));
     }
-    let parsed: DockConfig = serde_json::from_str(&raw)?;
+    let parsed: DockConfig = serde_json::from_str(raw)?;
     Ok(parsed)
 }
 
@@ -406,6 +405,7 @@ mod tests {
             name: "Counter-Strike 2".to_owned(),
             path: "steam://rungameid/730".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: "Steam Game".to_owned(),
             category: Category::Games,
             custom_icon_path: None,
@@ -559,6 +559,7 @@ mod tests {
             name: "VLC".to_owned(),
             path: "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: String::new(),
             category: Category::Apps,
             custom_icon_path: None,
@@ -586,6 +587,105 @@ mod tests {
         assert!(manager.is_dismissed(&item));
         manager.reset_to_discovered(Vec::new())?;
         assert!(!manager.is_dismissed(&item));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn io_error_during_load_propagates_without_resetting_config() -> AppResult<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("io_lock_load")?;
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::write(exe_dir.join("portable.flag"), b"")?;
+
+        let paths = AppPaths::resolve_from(&exe_dir, None)?;
+        let (manager, _) = ConfigManager::load_or_init(paths.clone())?;
+        manager.update_and_save(|cfg| {
+            cfg.edge = DockEdge::Right;
+            Ok(())
+        })?;
+        drop(manager);
+
+        let original_raw = std::fs::read_to_string(&paths.config_path)?;
+
+        // Hold an exclusive Windows file lock (share_mode = 0) so reads fail with an I/O error.
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.config_path)?;
+
+        let load_err = match ConfigManager::load_or_init(paths.clone()) {
+            Ok(_) => panic!("expected I/O error when config.json is exclusively locked"),
+            Err(err) => err,
+        };
+        assert!(matches!(load_err, AppError::Io(_)));
+        drop(lock_handle);
+
+        // config.json must remain intact and no .corrupt.* backup should have been created.
+        assert_eq!(std::fs::read_to_string(&paths.config_path)?, original_raw);
+        let corrupt_backups: Vec<_> = std::fs::read_dir(&paths.data_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(corrupt_backups.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_save_does_not_mutate_live_in_memory_state() -> AppResult<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("failed_save_rollback")?;
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::write(exe_dir.join("portable.flag"), b"")?;
+
+        let paths = AppPaths::resolve_from(&exe_dir, None)?;
+        let (manager, _) = ConfigManager::load_or_init(paths.clone())?;
+        manager.add_manual_item(DockItem {
+            id: "pin-test".to_owned(),
+            name: "Notepad".to_owned(),
+            path: "C:\\Windows\\System32\\notepad.exe".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Tools,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::Manual,
+            steam_app_id: None,
+            launch_count: 0,
+        })?;
+
+        // Prevent atomic rename replacement by locking config.json with share_mode(0).
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.config_path)?;
+
+        let save_res = manager.update_and_save(|cfg| {
+            cfg.edge = DockEdge::Right;
+            if let Some(item) = cfg.items.first_mut() {
+                item.pinned = true;
+            }
+            Ok(())
+        });
+        assert!(save_res.is_err());
+        drop(lock_handle);
+
+        // Live state must still reflect the last successfully persisted config.
+        let snap = manager.snapshot();
+        assert_eq!(snap.edge, DockEdge::Left);
+        assert!(!snap.items[0].pinned);
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

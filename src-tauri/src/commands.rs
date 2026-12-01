@@ -9,7 +9,8 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use crate::config::ConfigManager;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    normalize_path_key, Category, DockConfig, DockEdge, DockItem, ItemSource, RescanResult,
+    build_target_dedup_key, normalize_path_key, Category, DockConfig, DockEdge, DockItem,
+    ItemSource, RescanResult,
 };
 use crate::scanner::{
     discover_live, generate_manual_id, merge_discovered_items, WindowsScanHost,
@@ -102,6 +103,12 @@ pub struct DropPinResult {
     pub added: usize,
     pub skipped: usize,
     pub config: DockConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchItemResult {
+    pub config: DockConfig,
+    pub warning: Option<String>,
 }
 
 #[tauri::command]
@@ -232,7 +239,7 @@ pub async fn launch_item(
     config_mgr: State<'_, ConfigManager>,
     shell: State<'_, WinShell>,
     coord: State<'_, WindowCoordinator>,
-) -> AppResult<DockConfig> {
+) -> AppResult<LaunchItemResult> {
     let item = config_mgr
         .snapshot()
         .items
@@ -242,21 +249,48 @@ pub async fn launch_item(
 
     let effective_admin = run_as_admin.unwrap_or(item.run_as_admin);
     shell
-        .launch_target(&item.path, &item.arguments, effective_admin)
+        .launch_target(
+            &item.path,
+            &item.arguments,
+            item.working_dir.as_deref(),
+            effective_admin,
+        )
         .await?;
 
-    let updated_cfg = config_mgr.update_and_save(|cfg| {
+    let (config, warning) = persist_launch_count_or_warn(&config_mgr, &id);
+
+    if config.auto_collapse_on_launch && !coord.is_pinned() {
+        let _ = coord.request_collapse_dock(&app, &config_mgr);
+    }
+
+    Ok(LaunchItemResult { config, warning })
+}
+
+fn persist_launch_count_or_warn(
+    config_mgr: &ConfigManager,
+    id: &str,
+) -> (DockConfig, Option<String>) {
+    match config_mgr.update_and_save(|cfg| {
         if let Some(target_item) = cfg.items.iter_mut().find(|i| i.id == id) {
             target_item.launch_count = target_item.launch_count.saturating_add(1);
         }
         Ok(cfg.clone())
-    })?;
-
-    if updated_cfg.auto_collapse_on_launch && !coord.is_pinned() {
-        let _ = coord.request_collapse_dock(&app, &config_mgr);
+    }) {
+        Ok(updated_cfg) => (updated_cfg, None),
+        Err(err) => {
+            tracing::warn!(
+                id = %id,
+                error = %err,
+                "Launched shortcut successfully, but failed to persist launch count"
+            );
+            (
+                config_mgr.snapshot(),
+                Some(format!(
+                    "Shortcut launched, but failed to save launch count: {err}"
+                )),
+            )
+        }
     }
-
-    Ok(updated_cfg)
 }
 
 #[tauri::command]
@@ -265,21 +299,21 @@ pub async fn launch_system_tool(
     shell: State<'_, WinShell>,
 ) -> AppResult<()> {
     match tool {
-        SystemToolKind::Taskmgr => shell.launch_target("taskmgr.exe", "", false).await,
+        SystemToolKind::Taskmgr => shell.launch_target("taskmgr.exe", "", None, false).await,
         SystemToolKind::Terminal => {
             let wt_path = std::env::var_os("LOCALAPPDATA")
                 .map(|dir| PathBuf::from(dir).join("Microsoft\\WindowsApps\\wt.exe"))
                 .filter(|p| p.is_file());
             if let Some(wt) = wt_path {
                 if shell
-                    .launch_target(&wt.to_string_lossy(), "", false)
+                    .launch_target(&wt.to_string_lossy(), "", None, false)
                     .await
                     .is_ok()
                 {
                     return Ok(());
                 }
             }
-            shell.launch_target("cmd.exe", "", false).await
+            shell.launch_target("cmd.exe", "", None, false).await
         }
         SystemToolKind::Lock => win_shell::lock_workstation(),
     }
@@ -348,6 +382,7 @@ pub fn add_item(
         name,
         path,
         arguments: input.arguments.trim().to_owned(),
+        working_dir: None,
         description: input.description.trim().to_owned(),
         category: input.category,
         custom_icon_path: normalize_optional_string(input.custom_icon_path),
@@ -712,7 +747,7 @@ pub async fn pin_dropped_files(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
 
-        let (final_target, args, desc) = if is_lnk {
+        let (final_target, args, working_dir, desc) = if is_lnk {
             match shell.resolve_lnk(path.to_path_buf()).await {
                 Ok(Some(resolved)) => {
                     let target_path = resolved.target_path.trim().trim_matches('"').to_owned();
@@ -722,7 +757,12 @@ pub async fn pin_dropped_files(
                         skipped += 1;
                         continue;
                     }
-                    (target_path, resolved.arguments, resolved.description)
+                    (
+                        target_path,
+                        resolved.arguments,
+                        resolved.working_dir,
+                        resolved.description,
+                    )
                 }
                 _ => {
                     skipped += 1;
@@ -730,23 +770,23 @@ pub async fn pin_dropped_files(
                 }
             }
         } else {
-            (trimmed.to_owned(), String::new(), String::new())
+            (trimmed.to_owned(), String::new(), None, String::new())
         };
 
-        let target_key = canonicalize_or_norm(&final_target);
-        if prepared
-            .iter()
-            .any(|item| canonicalize_or_norm(&item.path) == target_key)
-        {
+        let target_key = build_target_dedup_key(&canonicalize_or_norm(&final_target), &args);
+        if prepared.iter().any(|item| {
+            build_target_dedup_key(&canonicalize_or_norm(&item.path), &item.arguments) == target_key
+        }) {
             skipped += 1;
             continue;
         }
 
         prepared.push(DockItem {
-            id: generate_manual_id(&final_target),
+            id: generate_manual_id(&target_key),
             name: display_name,
             path: final_target,
             arguments: args,
+            working_dir,
             description: desc,
             category,
             custom_icon_path: None,
@@ -759,36 +799,44 @@ pub async fn pin_dropped_files(
         });
     }
 
-    let (added, final_skipped, config) = config_mgr.update_and_save(|cfg| {
-        let mut existing_keys: HashSet<String> = cfg
-            .items
-            .iter()
-            .map(|i| canonicalize_or_norm(&i.path))
-            .collect();
-
-        let mut added_count = 0_usize;
-        let mut local_skipped = skipped;
-
-        for item in prepared {
-            let key = canonicalize_or_norm(&item.path);
-            let norm_key = normalize_path_key(&item.path);
-            if !existing_keys.insert(key.clone()) {
-                local_skipped += 1;
-                continue;
-            }
-            cfg.dismissed.retain(|d| d != &key && d != &norm_key);
-            cfg.items.push(item);
-            added_count += 1;
-        }
-
-        Ok((added_count, local_skipped, cfg.clone()))
-    })?;
+    let (added, final_skipped, config) =
+        config_mgr.update_and_save(|cfg| Ok(merge_dropped_items(cfg, prepared, skipped)))?;
 
     Ok(DropPinResult {
         added,
         skipped: final_skipped,
         config,
     })
+}
+
+fn merge_dropped_items(
+    cfg: &mut DockConfig,
+    prepared: Vec<DockItem>,
+    initial_skipped: usize,
+) -> (usize, usize, DockConfig) {
+    let mut existing_keys: HashSet<String> = cfg
+        .items
+        .iter()
+        .map(|i| build_target_dedup_key(&canonicalize_or_norm(&i.path), &i.arguments))
+        .collect();
+
+    let mut added_count = 0_usize;
+    let mut local_skipped = initial_skipped;
+
+    for item in prepared {
+        let dedup_key = build_target_dedup_key(&canonicalize_or_norm(&item.path), &item.arguments);
+        let path_key = canonicalize_or_norm(&item.path);
+        let norm_key = normalize_path_key(&item.path);
+        if !existing_keys.insert(dedup_key) {
+            local_skipped += 1;
+            continue;
+        }
+        cfg.dismissed.retain(|d| d != &path_key && d != &norm_key);
+        cfg.items.push(item);
+        added_count += 1;
+    }
+
+    (added_count, local_skipped, cfg.clone())
 }
 
 fn canonicalize_or_norm(raw: &str) -> String {
@@ -809,4 +857,106 @@ fn normalize_optional_string(opt: Option<String>) -> Option<String> {
             Some(trimmed)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppPaths;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CMD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(label: &str) -> AppResult<PathBuf> {
+        let seq = CMD_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "harbor_cmd_test_{label}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn post_launch_save_failure_returns_warning_and_preserves_auto_collapse_flag() -> AppResult<()>
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("launch_warn")?;
+        let exe_dir = root.join("app");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::write(exe_dir.join("portable.flag"), b"")?;
+
+        let paths = AppPaths::resolve_from(&exe_dir, None)?;
+        let (manager, _) = ConfigManager::load_or_init(paths.clone())?;
+        manager.add_manual_item(DockItem {
+            id: "item-1".to_owned(),
+            name: "Notepad".to_owned(),
+            path: "C:\\Windows\\System32\\notepad.exe".to_owned(),
+            arguments: String::new(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Tools,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: false,
+            source: ItemSource::Manual,
+            steam_app_id: None,
+            launch_count: 0,
+        })?;
+
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.config_path)?;
+
+        let (cfg, warning) = persist_launch_count_or_warn(&manager, "item-1");
+        drop(lock_handle);
+
+        assert!(warning.is_some());
+        assert!(cfg.auto_collapse_on_launch);
+        assert_eq!(cfg.items[0].launch_count, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_dropped_items_distinguishes_same_exe_with_different_arguments() {
+        let mut cfg = DockConfig::default();
+        let make_drop = |id: &str, args: &str| DockItem {
+            id: id.to_owned(),
+            name: format!("Edge {args}"),
+            path: "C:\\Program Files\\Edge\\msedge.exe".to_owned(),
+            arguments: args.to_owned(),
+            working_dir: None,
+            description: String::new(),
+            category: Category::Apps,
+            custom_icon_path: None,
+            icon_source_path: None,
+            run_as_admin: false,
+            pinned: true,
+            source: ItemSource::Manual,
+            steam_app_id: None,
+            launch_count: 0,
+        };
+
+        let (added, skipped, _) = merge_dropped_items(
+            &mut cfg,
+            vec![
+                make_drop("d1", "--profile-directory=\"Profile 1\""),
+                make_drop("d2", "--profile-directory=\"Profile 2\""),
+                make_drop("d3", "  --profile-directory=\"Profile 1\"  "),
+            ],
+            0,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(skipped, 1);
+        assert_eq!(cfg.items.len(), 2);
+        assert_ne!(cfg.items[0].id, cfg.items[1].id);
+    }
 }

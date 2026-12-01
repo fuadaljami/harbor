@@ -68,6 +68,7 @@ static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct ResolvedLnk {
     pub target_path: String,
     pub arguments: String,
+    pub working_dir: Option<String>,
     pub description: String,
 }
 
@@ -96,6 +97,7 @@ enum LaunchJob {
     Execute {
         target: String,
         arguments: String,
+        working_dir: Option<String>,
         run_as_admin: bool,
         reply: oneshot::Sender<AppResult<()>>,
     },
@@ -339,13 +341,19 @@ impl WinShell {
                         LaunchJob::Execute {
                             target,
                             arguments,
+                            working_dir,
                             run_as_admin,
                             reply,
                         } => {
                             if reply.is_closed() {
                                 continue;
                             }
-                            let res = launch_target_sync(&target, &arguments, run_as_admin);
+                            let res = launch_target_sync(
+                                &target,
+                                &arguments,
+                                working_dir.as_deref(),
+                                run_as_admin,
+                            );
                             let _ = reply.send(res);
                         }
                         LaunchJob::OpenLocation { target, reply } => {
@@ -461,6 +469,7 @@ impl WinShell {
         &self,
         target: &str,
         arguments: &str,
+        working_dir: Option<&str>,
         run_as_admin: bool,
     ) -> AppResult<()> {
         let trimmed = target.trim();
@@ -472,6 +481,9 @@ impl WinShell {
         let job = LaunchJob::Execute {
             target: trimmed.to_owned(),
             arguments: arguments.to_owned(),
+            working_dir: working_dir
+                .map(|s| s.trim().trim_matches('"').trim().to_owned())
+                .filter(|s| !s.is_empty()),
             run_as_admin,
             reply: reply_tx,
         };
@@ -963,6 +975,23 @@ fn resolve_lnk_sync(lnk_path: &Path) -> AppResult<Option<ResolvedLnk>> {
         String::new()
     };
 
+    let mut dir_buf = [0_u16; 1024];
+    // SAFETY: `dir_buf` is a writable stack slice sized for ShellLink working directory output.
+    let working_dir = if unsafe { shell_link.GetWorkingDirectory(&mut dir_buf) }.is_ok() {
+        let trimmed = from_wide_null_terminated(&dir_buf)
+            .trim()
+            .trim_matches('"')
+            .trim()
+            .to_owned();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    } else {
+        None
+    };
+
     let mut desc_buf = [0_u16; 512];
     // SAFETY: `desc_buf` is a writable stack slice sized for ShellLink description output.
     let description = if unsafe { shell_link.GetDescription(&mut desc_buf) }.is_ok() {
@@ -974,11 +1003,36 @@ fn resolve_lnk_sync(lnk_path: &Path) -> AppResult<Option<ResolvedLnk>> {
     Ok(Some(ResolvedLnk {
         target_path,
         arguments,
+        working_dir,
         description,
     }))
 }
 
-fn launch_target_sync(target: &str, arguments: &str, run_as_admin: bool) -> AppResult<()> {
+fn resolve_launch_working_dir(target: &str, working_dir: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = working_dir
+        .map(|s| s.trim().trim_matches('"').trim())
+        .filter(|s| !s.is_empty())
+    {
+        let dir_path = strip_verbatim_prefix(Path::new(dir));
+        if dir_path.is_dir() {
+            return Some(dir_path);
+        }
+    }
+    if !is_non_file_uri(target) {
+        return Path::new(target)
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf);
+    }
+    None
+}
+
+fn launch_target_sync(
+    target: &str,
+    arguments: &str,
+    working_dir: Option<&str>,
+    run_as_admin: bool,
+) -> AppResult<()> {
     let verb_wide = if run_as_admin {
         Some(to_wide_null("runas"))
     } else {
@@ -992,14 +1046,8 @@ fn launch_target_sync(target: &str, arguments: &str, run_as_admin: bool) -> AppR
         Some(to_wide_null(args_trimmed))
     };
 
-    let working_dir_wide = if !is_non_file_uri(target) {
-        Path::new(target)
-            .parent()
-            .filter(|p| p.is_dir())
-            .map(|p| to_wide_null(&p.to_string_lossy()))
-    } else {
-        None
-    };
+    let working_dir_wide =
+        resolve_launch_working_dir(target, working_dir).map(|p| to_wide_null(&p.to_string_lossy()));
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -1038,13 +1086,13 @@ fn open_file_location_sync(target: &str) -> AppResult<()> {
             &std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
         );
         let select_arg = format!("/select,\"{}\"", canonical.to_string_lossy());
-        return launch_target_sync("explorer.exe", &select_arg, false);
+        return launch_target_sync("explorer.exe", &select_arg, None, false);
     }
     if path.is_dir() {
-        return launch_target_sync(&path.to_string_lossy(), "", false);
+        return launch_target_sync(&path.to_string_lossy(), "", None, false);
     }
     if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
-        return launch_target_sync(&parent.to_string_lossy(), "", false);
+        return launch_target_sync(&parent.to_string_lossy(), "", None, false);
     }
     Err(AppError::NotFound(format!(
         "File or parent folder does not exist: {target}"
@@ -1495,6 +1543,52 @@ mod tests {
         assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
 
         let _ = std::fs::remove_dir_all(&temp_cache);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_launch_working_dir_prefers_configured_dir_and_falls_back_to_parent() -> AppResult<()>
+    {
+        let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "harbor_workdir_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let target_dir = root.join("bin");
+        let work_dir = root.join("workspace");
+        std::fs::create_dir_all(&target_dir)?;
+        std::fs::create_dir_all(&work_dir)?;
+        let exe_path = target_dir.join("app.exe");
+        std::fs::write(&exe_path, b"exe")?;
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        let work_str = work_dir.to_string_lossy().into_owned();
+
+        assert_eq!(
+            resolve_launch_working_dir(&exe_str, Some(&work_str)),
+            Some(work_dir.clone())
+        );
+        assert_eq!(
+            resolve_launch_working_dir(&exe_str, None),
+            Some(target_dir.clone())
+        );
+        assert_eq!(
+            resolve_launch_working_dir(&exe_str, Some("   ")),
+            Some(target_dir.clone())
+        );
+        assert_eq!(
+            resolve_launch_working_dir(
+                &exe_str,
+                Some(&root.join("missing_dir").to_string_lossy())
+            ),
+            Some(target_dir)
+        );
+        assert_eq!(
+            resolve_launch_working_dir("steam://rungameid/730", None),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

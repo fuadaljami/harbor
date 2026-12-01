@@ -28,7 +28,7 @@ interface UseKeyboardNavOptions {
   onCloseContextMenu: () => void;
   onCloseModal: () => void;
   onCancelHotkeyRecorder?: () => void;
-  onLaunchItem: (item: DockItem, runAsAdmin: boolean) => void;
+  onLaunchItem: (item: DockItem, runAsAdmin?: boolean) => void;
 }
 
 const ENTER_LAUNCH_DEBOUNCE_MS = 500;
@@ -273,7 +273,7 @@ export function useKeyboardNav({
           return;
         }
         lastEnterLaunchRef.current = now;
-        onLaunchItem(targetItem, e.ctrlKey);
+        onLaunchItem(targetItem, e.ctrlKey ? true : undefined);
       }
     };
 

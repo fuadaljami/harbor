@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, RotateCcw } from "lucide-react";
 import { AddEditModal } from "./components/AddEditModal";
 import { BottomControlBar } from "./components/BottomControlBar";
 import { CategoryRail, type RailCategory } from "./components/CategoryRail";
@@ -57,6 +58,9 @@ function sortGroupItems(items: DockItem[], category: Category): DockItem[] {
 export default function App() {
   const [config, setConfig] = useState<DockConfig | null>(null);
   const [layout, setLayout] = useState<WindowLayoutState | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [isRetryingInit, setIsRetryingInit] = useState<boolean>(false);
+  const [initAttempt, setInitAttempt] = useState<number>(0);
   const [monitors, setMonitors] = useState<MonitorDescriptor[]>([]);
   const [hotkeyWarning, setHotkeyWarning] = useState<string | null>(null);
   const [isPortable, setIsPortable] = useState<boolean>(false);
@@ -242,9 +246,11 @@ export default function App() {
   // Load initial state and subscribe to Rust window/drop/hotkey events.
   useEffect(() => {
     let active = true;
+    let initCompleted = false;
     const unlisteners: Array<() => void> = [];
 
     const init = async () => {
+      setIsRetryingInit(true);
       try {
         const initial = await ipc.getInitialState();
         if (!active) return;
@@ -328,8 +334,16 @@ export default function App() {
             }
           }),
         );
+
+        initCompleted = true;
+        setInitError(null);
+        setIsRetryingInit(false);
       } catch (err) {
-        if (active) {
+        if (!active) return;
+        setIsRetryingInit(false);
+        if (!initCompleted) {
+          setInitError(parseAppError(err).message);
+        } else {
           handleUnknownError(err);
         }
       }
@@ -344,6 +358,7 @@ export default function App() {
       }
     };
   }, [
+    initAttempt,
     applyLayoutState,
     clearCollapseFallbackTimer,
     commitCollapseOnce,
@@ -459,15 +474,18 @@ export default function App() {
   }, [handleUnknownError, pushToast]);
 
   const handleLaunch = useCallback(
-    async (item: DockItem, runAsAdmin: boolean) => {
+    async (item: DockItem, runAsAdmin?: boolean) => {
       try {
-        const nextCfg = await ipc.launchItem(item.id, runAsAdmin);
-        setConfig(nextCfg);
+        const res = await ipc.launchItem(item.id, runAsAdmin);
+        setConfig(res.config);
+        if (res.warning) {
+          pushToast("warning", "Launch count not saved", res.warning);
+        }
       } catch (err) {
         handleUnknownError(err);
       }
     },
-    [handleUnknownError],
+    [handleUnknownError, pushToast],
   );
 
   const handleSystemTool = useCallback(
@@ -698,6 +716,50 @@ export default function App() {
       canMoveDown: idx >= 0 && idx < group.length - 1,
     };
   }, [contextMenu, config]);
+
+  const handleRetryInit = useCallback(() => {
+    setInitAttempt((prev) => prev + 1);
+  }, []);
+
+  if (initError && (!config || !layout)) {
+    return (
+      <div className="w-full h-full flex items-center justify-center p-4 bg-harbor-rail/95 overflow-y-auto">
+        <div
+          role="alert"
+          className="w-full max-w-[340px] rounded-xl bg-harbor-panel border border-harbor-border shadow-2xl p-4 flex flex-col gap-3 text-harbor-textPrimary"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="w-5 h-5 text-harbor-danger shrink-0 mt-0.5"
+              strokeWidth={1.75}
+            />
+            <div className="min-w-0 flex-1">
+              <h1 className="text-[13.5px] font-semibold leading-tight">
+                Failed to load Harbor
+              </h1>
+              <p className="mt-1 text-xs text-harbor-textSecondary break-words leading-relaxed">
+                {initError}
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={isRetryingInit}
+              onClick={handleRetryInit}
+              className="px-3 py-1.5 rounded-md bg-harbor-blurple hover:bg-harbor-blurpleHover disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+            >
+              <RotateCcw
+                className={`w-3.5 h-3.5 ${isRetryingInit ? "animate-spin" : ""}`}
+                strokeWidth={1.75}
+              />
+              <span>{isRetryingInit ? "Retrying..." : "Retry"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!config || !layout) {
     return <div className="w-full h-full bg-transparent" />;

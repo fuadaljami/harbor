@@ -45,6 +45,8 @@ pub struct DockItem {
     #[serde(default)]
     pub arguments: String,
     #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub category: Category,
@@ -147,6 +149,19 @@ pub fn normalize_path_key(raw: &str) -> String {
     }
 }
 
+/// Combines a normalized/canonical target path key with trimmed launch arguments
+/// so shortcuts targeting the same executable with distinct arguments do not collide.
+#[must_use]
+pub fn build_target_dedup_key(target_key: &str, arguments: &str) -> String {
+    let clean_target = target_key.trim();
+    let clean_args = arguments.trim();
+    if clean_target.is_empty() || clean_args.is_empty() {
+        clean_target.to_owned()
+    } else {
+        format!("{clean_target}\0{clean_args}")
+    }
+}
+
 /// Full persisted Harbor configuration (`config.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DockConfig {
@@ -233,6 +248,7 @@ mod tests {
             name: "Game".to_owned(),
             path: "steam://rungameid/730".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: String::new(),
             category: Category::Games,
             custom_icon_path: Some("C:\\Custom\\icon.png".to_owned()),
@@ -260,6 +276,7 @@ mod tests {
             name: "Hades".to_owned(),
             path: "steam://rungameid/1145360".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: String::new(),
             category: Category::Games,
             custom_icon_path: None,
@@ -277,6 +294,7 @@ mod tests {
             name: "Notepad".to_owned(),
             path: "\"C:/Windows/System32/notepad.exe\"".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: String::new(),
             category: Category::Tools,
             custom_icon_path: None,

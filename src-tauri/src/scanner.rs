@@ -10,7 +10,8 @@ use tokio::sync::Semaphore;
 use crate::config::is_key_dismissed;
 use crate::error::AppResult;
 use crate::models::{
-    normalize_path_key, Category, DockConfig, DockItem, ItemSource, RescanResult,
+    build_target_dedup_key, normalize_path_key, Category, DockConfig, DockItem, ItemSource,
+    RescanResult,
 };
 use crate::win_shell::{
     hex_encode, is_drive_mounted, is_non_file_uri, read_steam_install_path,
@@ -174,7 +175,8 @@ pub fn discover_items(
 
     // 2. Core Windows system utilities (`Tools`).
     for util in &env.system_utilities {
-        let target_key = host.canonicalize_key(&util.path);
+        let target_key =
+            build_target_dedup_key(&host.canonicalize_key(&util.path), &util.arguments);
         if !target_key.is_empty() && seen_target_keys.insert(target_key) {
             discovered.push(util.clone());
         }
@@ -194,7 +196,8 @@ pub fn discover_items(
         let Some(item) = build_start_menu_item(&lnk_path, resolver, host) else {
             continue;
         };
-        let canonical_key = host.canonicalize_key(&item.path);
+        let canonical_key =
+            build_target_dedup_key(&host.canonicalize_key(&item.path), &item.arguments);
         if canonical_key.is_empty() || !seen_target_keys.insert(canonical_key) {
             continue;
         }
@@ -215,6 +218,7 @@ pub fn merge_discovered_items(
     scan: &ScanOutput,
     host: &dyn ScanHost,
 ) -> RescanResult {
+    let mut existing_ids = HashSet::with_capacity(config.items.len());
     let mut existing_steam_ids = HashSet::new();
     let mut existing_target_keys = HashSet::new();
     let mut discovered_steam_by_id: HashMap<String, &DockItem> = HashMap::new();
@@ -228,6 +232,7 @@ pub fn merge_discovered_items(
     }
 
     for existing in &mut config.items {
+        existing_ids.insert(existing.id.clone());
         if existing.source == ItemSource::Steam {
             if let Some(app_id) = existing.steam_app_id.as_deref() {
                 let id_key = app_id.to_ascii_lowercase();
@@ -240,13 +245,22 @@ pub fn merge_discovered_items(
                 }
             }
         } else {
-            existing_target_keys.insert(normalize_path_key(&existing.path));
-            existing_target_keys.insert(host.canonicalize_key(&existing.path));
+            existing_target_keys.insert(build_target_dedup_key(
+                &normalize_path_key(&existing.path),
+                &existing.arguments,
+            ));
+            existing_target_keys.insert(build_target_dedup_key(
+                &host.canonicalize_key(&existing.path),
+                &existing.arguments,
+            ));
         }
     }
 
     let mut added = 0_usize;
     for candidate in &scan.discovered {
+        if existing_ids.contains(&candidate.id) {
+            continue;
+        }
         if candidate.source == ItemSource::Steam {
             let Some(app_id) = candidate.steam_app_id.as_deref() else {
                 continue;
@@ -257,19 +271,23 @@ pub fn merge_discovered_items(
                 continue;
             }
             if existing_steam_ids.insert(id_key) {
+                existing_ids.insert(candidate.id.clone());
                 config.items.push(candidate.clone());
                 added += 1;
             }
         } else {
-            let norm_key = normalize_path_key(&candidate.path);
-            let canon_key = host.canonicalize_key(&candidate.path);
-            if is_key_dismissed(&config.dismissed, &canon_key, &norm_key) {
+            let norm_path = normalize_path_key(&candidate.path);
+            let canon_path = host.canonicalize_key(&candidate.path);
+            if is_key_dismissed(&config.dismissed, &canon_path, &norm_path) {
                 continue;
             }
+            let norm_key = build_target_dedup_key(&norm_path, &candidate.arguments);
+            let canon_key = build_target_dedup_key(&canon_path, &candidate.arguments);
             if existing_target_keys.contains(&norm_key) || existing_target_keys.contains(&canon_key)
             {
                 continue;
             }
+            existing_ids.insert(candidate.id.clone());
             existing_target_keys.insert(norm_key);
             existing_target_keys.insert(canon_key);
             config.items.push(candidate.clone());
@@ -434,6 +452,7 @@ fn collect_core_windows_utilities() -> Vec<DockItem> {
             name: name.to_owned(),
             path: path_str,
             arguments: String::new(),
+            working_dir: None,
             description: description.to_owned(),
             category: Category::Tools,
             custom_icon_path: None,
@@ -508,6 +527,7 @@ fn build_start_menu_item(
 
     let category = categorize_shortcut(&shortcut_name, &target_trimmed);
     let canonical_key = host.canonicalize_key(&target_trimmed);
+    let id_key = build_target_dedup_key(&canonical_key, &resolved.arguments);
     let description = if resolved.description.trim().is_empty() {
         "Start Menu Shortcut".to_owned()
     } else {
@@ -515,10 +535,11 @@ fn build_start_menu_item(
     };
 
     Some(DockItem {
-        id: derive_scanned_id(&canonical_key),
+        id: derive_scanned_id(&id_key),
         name: shortcut_name,
         path: target_trimmed,
         arguments: resolved.arguments,
+        working_dir: resolved.working_dir,
         description,
         category,
         custom_icon_path: None,
@@ -731,6 +752,7 @@ fn discover_steam_games(
                 name: clean_name,
                 path: format!("steam://rungameid/{}", manifest.appid),
                 arguments: String::new(),
+                working_dir: None,
                 description: "Steam Game".to_owned(),
                 category: Category::Games,
                 custom_icon_path: None,
@@ -1309,6 +1331,7 @@ mod tests {
             name: "Hades (Custom Title)".to_owned(),
             path: "steam://rungameid/1145360".to_owned(),
             arguments: "-vulkan".to_owned(),
+            working_dir: None,
             description: "My favorite roguelike".to_owned(),
             category: Category::Games,
             custom_icon_path: Some("C:\\Custom\\hades.png".to_owned()),
@@ -1326,6 +1349,7 @@ mod tests {
             name: "Elden Ring".to_owned(),
             path: "steam://rungameid/1245620".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: "Steam Game".to_owned(),
             category: Category::Games,
             custom_icon_path: None,
@@ -1344,6 +1368,7 @@ mod tests {
             name: "Uninstalled Game".to_owned(),
             path: "steam://rungameid/999999".to_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: "Steam Game".to_owned(),
             category: Category::Games,
             custom_icon_path: None,
@@ -1361,6 +1386,7 @@ mod tests {
             name: "Custom Tool".to_owned(),
             path: root.join("nonexistent_manual.exe").to_string_lossy().into_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: String::new(),
             category: Category::Tools,
             custom_icon_path: None,
@@ -1460,6 +1486,7 @@ mod tests {
             ResolvedLnk {
                 target_path: firefox_exe.to_string_lossy().into_owned(),
                 arguments: String::new(),
+                working_dir: None,
                 description: "Mozilla Firefox".to_owned(),
             },
         );
@@ -1469,6 +1496,7 @@ mod tests {
                 // Intentionally alter case & slashes to test canonical deduplication.
                 target_path: firefox_exe.to_string_lossy().replace('\\', "/").to_uppercase(),
                 arguments: String::new(),
+                working_dir: None,
                 description: "Firefox Common".to_owned(),
             },
         );
@@ -1477,6 +1505,7 @@ mod tests {
             ResolvedLnk {
                 target_path: chrome_exe.to_string_lossy().into_owned(),
                 arguments: String::new(),
+                working_dir: None,
                 description: "Web Browser".to_owned(),
             },
         );
@@ -1485,6 +1514,7 @@ mod tests {
             ResolvedLnk {
                 target_path: firefox_exe.to_string_lossy().into_owned(),
                 arguments: String::new(),
+                working_dir: None,
                 description: String::new(),
             },
         );
@@ -1493,6 +1523,7 @@ mod tests {
             ResolvedLnk {
                 target_path: wt_exe.to_string_lossy().into_owned(),
                 arguments: String::new(),
+                working_dir: None,
                 description: String::new(),
             },
         );
@@ -1515,6 +1546,7 @@ mod tests {
             name: "Chrome (Pinned)".to_owned(),
             path: chrome_exe.to_string_lossy().into_owned(),
             arguments: String::new(),
+            working_dir: None,
             description: "Manual browser".to_owned(),
             category: Category::Apps,
             custom_icon_path: None,
@@ -1554,6 +1586,85 @@ mod tests {
         let scan2 = discover_items(&env, &resolver, &host);
         let rescan2 = merge_discovered_items(&mut config, &scan2, &host);
         assert_eq!(rescan2.added, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn start_menu_keeps_same_target_with_distinct_arguments_and_assigns_unique_ids() -> AppResult<()>
+    {
+        let root = make_temp_dir("args_dedupe")?;
+        let user_sm = root.join("UserStartMenu\\Programs");
+        let common_sm = root.join("CommonStartMenu\\Programs");
+        let apps_dir = root.join("Apps");
+        std::fs::create_dir_all(&user_sm)?;
+        std::fs::create_dir_all(&common_sm)?;
+        std::fs::create_dir_all(&apps_dir)?;
+
+        let chrome_exe = apps_dir.join("chrome.exe");
+        std::fs::write(&chrome_exe, b"chrome")?;
+
+        let work_lnk = user_sm.join("Chrome Work.lnk");
+        let personal_lnk = user_sm.join("Chrome Personal.lnk");
+        let duplicate_work_lnk = common_sm.join("Chrome Work Common.lnk");
+        std::fs::write(&work_lnk, b"lnk")?;
+        std::fs::write(&personal_lnk, b"lnk")?;
+        std::fs::write(&duplicate_work_lnk, b"lnk")?;
+
+        let mut lnk_map = HashMap::new();
+        lnk_map.insert(
+            work_lnk,
+            ResolvedLnk {
+                target_path: chrome_exe.to_string_lossy().into_owned(),
+                arguments: "--profile-directory=\"Work\"".to_owned(),
+                working_dir: Some(apps_dir.to_string_lossy().into_owned()),
+                description: "Work Profile".to_owned(),
+            },
+        );
+        lnk_map.insert(
+            personal_lnk,
+            ResolvedLnk {
+                target_path: chrome_exe.to_string_lossy().into_owned(),
+                arguments: "--profile-directory=\"Personal\"".to_owned(),
+                working_dir: None,
+                description: "Personal Profile".to_owned(),
+            },
+        );
+        lnk_map.insert(
+            duplicate_work_lnk,
+            ResolvedLnk {
+                target_path: chrome_exe.to_string_lossy().replace('\\', "/").to_uppercase(),
+                arguments: "  --profile-directory=\"Work\"  ".to_owned(),
+                working_dir: None,
+                description: "Duplicate Work Profile".to_owned(),
+            },
+        );
+
+        let resolver = FakeResolver { map: lnk_map };
+        let host = FakeHost::all_available();
+        let env = ScanEnvironment {
+            steam_root: None,
+            start_menu_dirs: vec![user_sm, common_sm],
+            system_utilities: Vec::new(),
+        };
+
+        let scan = discover_items(&env, &resolver, &host);
+        assert_eq!(scan.discovered.len(), 2);
+        assert_ne!(scan.discovered[0].id, scan.discovered[1].id);
+
+        let mut config = DockConfig::default();
+        let rescan = merge_discovered_items(&mut config, &scan, &host);
+        assert_eq!(rescan.added, 2);
+
+        // User-edited entry sharing an existing stable ID must not be duplicated or overwritten
+        // on rescan even if its path or arguments were customized.
+        config.items[0].name = "Work Browser (Edited)".to_owned();
+        config.items[0].arguments = "--profile-directory=\"Work\" --incognito".to_owned();
+        let rescan_after_edit = merge_discovered_items(&mut config, &scan, &host);
+        assert_eq!(rescan_after_edit.added, 0);
+        assert_eq!(config.items.len(), 2);
+        assert_eq!(config.items[0].name, "Work Browser (Edited)");
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

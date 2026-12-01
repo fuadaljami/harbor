@@ -20,6 +20,7 @@ import type {
   DropPinResult,
   HarborIpc,
   InitialStatePayload,
+  LaunchItemResult,
   MonitorDescriptor,
   NewItemInput,
   RescanPayload,
@@ -119,7 +120,7 @@ const tauriIpc: HarborIpc = {
   startHandleDrag: () => invoke<void>("start_handle_drag"),
   endHandleDrag: () => invoke<DragEndResult>("end_handle_drag"),
   launchItem: (id: string, runAsAdmin?: boolean) =>
-    invoke<DockConfig>("launch_item", {
+    invoke<LaunchItemResult>("launch_item", {
       id,
       runAsAdmin: runAsAdmin ?? null,
     }),
