@@ -23,11 +23,12 @@ Built with Rust, Tauri v2, and React — docks silently to your screen edge and 
 <!--
   TIP: Record a 5–10s GIF showing the edge handle sliding open, searching, and launching an app.
   Save it to `docs/demo.gif` and uncomment the block below!
+-->
 
 <div align="center">
   <img src="docs/demo.gif" alt="Harbor Launcher Demo" width="760" />
 </div>
--->
+
 
 ## ✨ Features
 
