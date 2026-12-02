@@ -26,7 +26,7 @@ Built with Rust, Tauri v2, and React — docks silently to your screen edge and 
 -->
 
 <div align="center">
-  <img src="docs/demo.gif" alt="Harbor Launcher Demo" width="760" />
+  <img src="docs/demo.gif" alt="Harbor Launcher Demo" width="420" />
 </div>
 
 
@@ -59,7 +59,7 @@ Want to keep Harbor on a USB drive or synced folder without touching `%LOCALAPPD
 
 ---
 
-## ⌨️ Keyboard Shortcuts
+## 🔑 Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -74,7 +74,7 @@ Want to keep Harbor on a USB drive or synced folder without touching `%LOCALAPPD
 
 ---
 
-## 🛠️ For Developers
+## 🔧 For Developers
 
 <details>
 <summary><strong>Tech Stack & Architecture</strong></summary>
